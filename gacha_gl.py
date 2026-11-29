@@ -633,6 +633,7 @@ class GLBackdrop(QOpenGLWidget):
         self.child = child
         self.state_fn = None
         self.current = None
+        self.pinned = None               # a looped video's path while it holds the picture
         self.input = None                # live capture device while video in is on
         self._input_opts = None          # its capture mode
         self.source2 = None              # a second capture device (the webcam), kept open
@@ -820,14 +821,14 @@ class GLBackdrop(QOpenGLWidget):
 
     def pick_random(self):
         files = self.videos_fn()
-        if self.source is None or not files:
+        if self.source is None or not files or self.pinned is not None:
             return None
         files = [f for f in files if f != self.default_video] or files
         pool = [f for f in files if f != self.current] or files
         return self.set_video(random.choice(pool), random_start=True)
 
     def jump(self):
-        if self.source is not None and not self.input:
+        if self.source is not None and not self.input and self.pinned is None:
             self.source.jump()
 
     # ---- generative layer ----

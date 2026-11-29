@@ -18,6 +18,7 @@ import bisect
 import html
 import json
 import math
+import os
 import random
 import re
 import subprocess
@@ -31,17 +32,17 @@ import soundfile as sf
 
 from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QSize, Qt, QRectF, QSettings,
                             QThread, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence,
-                           QPainter, QPalette, QPen, QPolygonF, QRegularExpressionValidator,
-                           QShortcut)
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence,
+                           QPainter, QPalette, QPen, QPixmap, QPolygonF,
+                           QRegularExpressionValidator, QShortcut)
 from PySide6.QtCore import QRegularExpression
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
     QColorDialog, QFileDialog, QFrame,
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox,
     QFormLayout, QGridLayout,
-    QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
     QSlider, QSpinBox,
     QStyle,
     QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTextBrowser, QTreeWidget,
@@ -65,9 +66,11 @@ from gacha_section import (DRUM_KINDS, DRUM_SAME, EXTRA_KINDS, Material, cut_bur
 import gacha_engine as E
 from scipy.signal import resample_poly
 import threading
+from collections import deque
 from gacha_video import VideoSource, video_has_audio, video_input_modes, video_inputs
 from gacha_fetch import (INSTALL_HINT as FETCH_INSTALL_HINT, FetchWorker,
                          fetch_available, looks_like_url)
+from gacha_split import DEFAULT_SECONDS as SPLIT_SECONDS, SplitWorker
 from gacha_midi import (CYCLES_CHANNELS, CYCLES_FX_PARAMS, CYCLES_LISTS, CYCLES_MACHINES,
                         CYCLES_PARAMS, CYCLES_RANGES, CYCLES_RETRIG_LENS, CYCLES_RETRIG_RATES,
                         CYCLES_ROOT, CYCLES_SAMPLER_KNOBS, CYCLES_SAMPLER_MODES, CYCLES_SLICE_NOTE,
@@ -78,8 +81,10 @@ from gacha_freeze import FREEZE
 from gacha_frag import (FRAG_DIRS, FRAG_DIVS, FRAG_PLAYS, FRAG_RATES, FRAG_UNITS, FRAGMENTS,
                         MAX_VOICES)
 import gacha_autofx
-from gacha_fx import (ALL_CHANNELS, AUDIO_FX, BIPOLAR, CHANNELS, FX_SET, FX_SETTINGS,
-                      VOICE_LABELS, VOICES)
+from gacha_fx import (ALL_CHANNELS, AT_SOURCE, AUDIO_FX, BIPOLAR, CHANNELS, FX_SET, FX_SETTINGS,
+                      LOOP, VOICE_LABELS, VOICES)
+import gacha_loop
+import gacha_radio
 from gacha_erae import (ERAE_AVAILABLE, PORT as ERAE_PORT, EraeSurface, PAGES as ERAE_PAGES,
                         DEFAULT_PAGES as ERAE_DEFAULT_PAGES, SETUP_DOC as ERAE_SETUP_DOC,
                         make_page as erae_make_page, W as ERAE_W, H as ERAE_H)
@@ -350,7 +355,7 @@ KEYMAP = [
     ("tape", "record", "R", "take: start / stop recording the live feed into RAM"),
     ("tape", "discard", "Shift+R", "forget the last take, or the one recording (RAM only)"),
     ("tape", "clear_takes", "Ctrl+Shift+R", "forget every take (RAM only, the files stay)"),
-    ("tape", "show_record", "Ctrl+R", "record the performance: the master, the five buses and "
+    ("tape", "show_record", "Ctrl+R", "record the performance: the master, the six buses and "
                                       "the MIDI out into a new folder of recordings/, start / stop"),
     ("clock", "tap", "T", "tap tempo, first tap on the downbeat"),
     ("clock", "downbeat", "D", "restart the bar now, tempo kept"),
@@ -399,15 +404,16 @@ KEYMAP += [("fx", f"fx_{k}", "", f"{lbl} strength, 0 (off) to 1")
            for k, lbl, _d, _t in VIDEO_EFFECTS]
 # the audio racks: eleven effects, a pan and a volume per channel (the live input and
 # the four stems), every one a knob; then a focused set (the same knobs for
-# whichever channel was focused last) and the five focus buttons
+# whichever channel was focused last) and the five focus buttons (the decay's
+# rows, gacha_fx.AT_SOURCE, came later: at the table's end, below)
 for _ch in CHANNELS:
     KEYMAP += [(f"audio_{_ch}", f"afx_{_ch}_{k}", "", f"{_ch}: {lbl}")
-               for k, lbl, _d, _t in AUDIO_FX]
+               for k, lbl, _d, _t in AUDIO_FX if k not in AT_SOURCE]
     KEYMAP += [(f"audio_{_ch}", f"avol_{_ch}", "", f"{_ch}: volume")]
 KEYMAP += [("audio_focus", f"focus_{_ch}", "", f"focus the {_ch} channel for the knobs below")
            for _ch in CHANNELS]
 KEYMAP += [("audio_focus", f"afx_{k}", "", f"{lbl} of the focused channel")
-           for k, lbl, _d, _t in AUDIO_FX]
+           for k, lbl, _d, _t in AUDIO_FX if k not in AT_SOURCE]
 KEYMAP += [("audio_focus", "avol", "", "volume of the focused channel")]
 # the master inserts (VST3 plugins after the racks): a bypass switch and
 # eight knobs, each pointed at a plugin parameter in the Audio FX tab
@@ -467,8 +473,9 @@ KEYMAP += [("section", "burst", "B", "burst: a slice of the material from a rand
            ("section", "break_kind_next", "", "next kind in the Break row's box (random, glitch, "
                                               "repeat, roll, rewind, echo out, riser)"),
            ("section", "auto_song", "", "auto song off/on: the set played by itself, a next or a "
-                                        "break every 8 to 32 bars, stems out now and then, "
-                                        "rarely the repeat run, a freeze, a burst"),
+                                        "break every 8 to 32 bars, stems out and a stem's decay "
+                                        "or its decay random ridden now and then, rarely the "
+                                        "repeat run, a freeze, a burst"),
            ("section", "auto_material", "", "auto material off/on: under auto song, the ticked "
                                             "samples (or videos) drawn again at random now and "
                                             "then, one to four of them")]
@@ -486,6 +493,21 @@ AUTO_SONG = {
     "mute_pass": 0.45,            # a stem out once in an 8-bar pass this often
     "mute_stems": (("drums", 0.5), ("layers", 0.2), ("chops", 0.15), ("events", 0.15)),
     "mute_bars": ((0.25, 0.3), (0.5, 0.3), (1.0, 0.3), (2.0, 0.1)),
+    "decay_pass": 0.4,            # a stem's decay ridden once in an 8-bar pass this often
+    "decay_stems": (("drums", 0.45), ("chops", 0.25), ("layers", 0.15), ("events", 0.15)),
+    "decay_bars": ((1.0, 0.35), (2.0, 0.4), (4.0, 0.25)),   # the ride's length
+    "decay_depth": (0.55, 0.85),  # how far it closes: the knob times (1 - this) at its deepest
+    # closing up to the bar line it ends on, cut short and opening from the
+    # one it starts on, or held short from one line to the other
+    "decay_shapes": (("close", 0.45), ("open", 0.25), ("hold", 0.3)),
+    # a stem's decay random raised in a pass that has no decay ride (one ride
+    # a pass at the most): the share of its samples cut short at the height
+    "rand_pass": 0.25,
+    "rand_stems": (("drums", 0.5), ("chops", 0.3), ("events", 0.1), ("layers", 0.1)),
+    "rand_bars": ((1.0, 0.3), (2.0, 0.45), (4.0, 0.25)),
+    "rand_amount": (0.4, 0.9),
+    # held, rising up to the bar line it ends on, or falling from the one it starts on
+    "rand_shapes": (("hold", 0.5), ("rise", 0.3), ("fall", 0.2)),
     "ladder": 0.1,                # the repeat run, per section
     "freeze": 0.15,               # a freeze for an eighth, per section
     "burst": 0.2,                 # a burst, per section
@@ -537,11 +559,11 @@ KEYMAP += [("voices", f"random_{_v}", "",
            for _v in KIT_PARTS]
 KEYMAP += [("voices", "voices_reset", "Shift+F8", "every stem and every voice back in, no solo "
                                                   "anywhere, the voice racks' effects off "
-                                                  "and their volumes at 1"),
+                                                  "and their decays and volumes at 1"),
            ("voices", "quant_next", "", "next quantize grid: off, 1/16, 1/8, 1/4, 1/2, bar")]
 for _v in VOICES:
     KEYMAP += [(f"rack_{_v}", f"afx_{_v}_{k}", "", f"{VOICE_LABELS[_v]}: {lbl}")
-               for k, lbl, _d, _t in AUDIO_FX]
+               for k, lbl, _d, _t in AUDIO_FX if k not in AT_SOURCE]
     KEYMAP += [(f"rack_{_v}", f"avol_{_v}", "", f"{VOICE_LABELS[_v]}: volume")]
 KEYMAP += [("audio_focus", f"focus_{_v}", "",
             f"focus the {VOICE_LABELS[_v]} voice for the knobs above")
@@ -696,6 +718,65 @@ KEYMAP += [("fxset", ident, "", f"{FX_LABEL[fx]} {label}: {what}"
             + (", as a knob over the menu" if kind == "list" else ""))
            for ident, fx, label, kind, _lo, _hi, _d, _s, what in FX_SETTINGS
            if ident not in ("rev_time", "rev_fb")]
+# the racks' decay (gacha_fx.AT_SOURCE: how long each sample plays, whole at
+# the top, 10 ms at the bottom), the four stems', the focused channel's and
+# every voice's: after the whole table, so the stock map above stays put
+# (the live input has no samples to cut: no row)
+def _source_rows(key):
+    """The rows of one of the players' knobs (gacha_fx.AT_SOURCE): the four
+    stems', the focused channel's, every voice's."""
+    lbl = FX_LABEL[key]
+    return [(f"audio_{ch}", f"afx_{ch}_{key}", "", f"{ch}: {lbl}") for ch in CHANNELS[1:]] \
+        + [("audio_focus", f"afx_{key}", "", f"{lbl} of the focused channel")] \
+        + [(f"rack_{v}", f"afx_{v}_{key}", "", f"{VOICE_LABELS[v]}: {lbl}") for v in VOICES]
+
+
+KEYMAP += _source_rows("decay")
+DECAY_ROWS = {f"afx_{_x}{k}" for k in AT_SOURCE
+              for _x in [""] + [f"{c}_" for c in CHANNELS[1:] + VOICES]}
+# the loop (gacha_loop: a file from the disk looped on the clock's bar): its
+# switch, the steps through its folder and its two menus, then its rack's
+# knobs and its focus button; rows that came after everything above, at the
+# table's end for the same reason
+KEYMAP += [("loop", "loop", "Ctrl+L", "loop the file selected in the Samples or the Videos list "
+                                      "on the clock's bar; the loop playing: stop it on the bar"),
+           ("loop", "loop_next", "Ctrl+.", "the next file of the loop's folder instead, on the bar"),
+           ("loop", "loop_prev", "Ctrl+,", "the file before it instead, on the bar"),
+           ("loop", "loop_stretch_next", "", "next way to fit the loop to the tempo: beats, "
+                                             "smooth, tape"),
+           ("loop", "loop_speed_next", "", "next reading of the loop's tempo: auto, x1, x1/2, x2")]
+KEYMAP += [("audio_loop", f"afx_{LOOP}_{k}", "", f"{LOOP}: {lbl}") for k, lbl, _d, _t in AUDIO_FX
+           if k != "decayrnd"]                    # (the loop has no decay random)
+KEYMAP += [("audio_loop", f"avol_{LOOP}", "", f"{LOOP}: volume"),
+           ("audio_focus", f"focus_{LOOP}", "", "focus the loop's channel for the focused knobs")]
+# the decay random (the decay left to chance, sample by sample): the stems',
+# the focused channel's and the voices', after everything above once more
+KEYMAP += _source_rows("decayrnd")
+# the radio (gacha_radio: a station of radio-browser.info into the live
+# input's place): its switch, the steps through the Radio tab's list and its
+# level; at the table's end like the loop's rows, and for the same reason
+KEYMAP += [("radio", "radio", "O", "the radio off/on: the row selected in the Radio tab when it "
+                                   "is in view, else the station last tuned in, into the live "
+                                   "input's place (the live rack, the A side of the pedal, the "
+                                   "takes)"),
+           ("radio", "radio_next", "Alt+.", "the next station of the Radio tab's list instead"),
+           ("radio", "radio_prev", "Alt+,", "the station before it instead"),
+           ("radio", "radio_vol", "", "level, 0 to 100 %: the radio's own, before the live rack")]
+# rows a saved MIDI map may not know yet: one whose stock binding is a control
+# the saved map already uses comes up unbound (see _midi_setup)
+LATE_ROWS = DECAY_ROWS | {f"afx_{LOOP}_{k}" for k, *_ in AUDIO_FX} \
+    | {f"avol_{LOOP}", f"focus_{LOOP}", "loop", "loop_next", "loop_prev", "loop_stretch_next",
+       "loop_speed_next", "radio", "radio_next", "radio_prev", "radio_vol"}
+# a rack knob at rest: the effects at 0, the decay and the volume at 1
+AFX_REST = {**{k: d for k, _l, d, _t in AUDIO_FX}, "vol": 1.0}
+# the rack knobs an auto fx group never sets or clears: the volumes are the
+# mix, yours; the stems' decays are yours too, auto song rides them without
+# touching the knob (its decay ride); the drum voices' decays are auto fx
+# drums' (gacha_autofx's decay section), like the voices' effects
+# drums' (gacha_autofx's decay section), like the voices' effects; the decay
+# random is the player's own hand on every rack (auto fx drums and auto
+# song raise it by moves in the engine, never by the knob)
+AFX_OWN = {"stems": {"vol"} | AT_SOURCE, "drums": {"vol", "decayrnd"}}
 _MC_KNOBS = [key for key, _cc, _l, kind, *_ in CYCLES_PARAMS if kind != "on"]
 MC_CONTINUOUS = {f"mc_{_t}_{k}" for _t in MC_TRACKS for k in _MC_KNOBS} \
     | {f"mc_{k}" for k in _MC_KNOBS} \
@@ -713,7 +794,7 @@ CONTINUOUS = {"ab", "volume", "sync", "shader_mix", "shader_pick", "avol", "burs
               "frag_size", "frag_rate", "frag_motion", "frag_pitch", "frag_speed",
               "frag_repeats", "frag_shape", "frag_a", "frag_d", "frag_s", "frag_r",
               "rev_time", "rev_fb", "freeze_size", "freeze_smear", "freeze_pitch",
-              "freeze_a", "freeze_r"} \
+              "freeze_a", "freeze_r", "radio_vol"} \
     | {f"lfo_{_n}_depth" for _n in range(1, LFO_SLOTS + 1)} \
     | {f"macro_{_n}" for _n in range(1, MACRO_SLOTS + 1)} \
     | {f"grade_{k}" for k, *_ in VIDEO_GRADE} | {f"fx_{k}" for k, *_ in VIDEO_EFFECTS} \
@@ -737,6 +818,8 @@ KEYMAP_GROUPS = {"show": "picture", "tape": "tape", "clock": "clock",
                  "keep": "canvas: on it alone, or the whole screen",
                  "voices": "drum voices", "pads": "drum pads", "lfo": "LFOs", "scene": "scenes",
                  "macro": "macros", "frag": "fragments: the sliced bar",
+                 "loop": "loop: a file on the clock's bar", "audio_loop": "audio rack: loop",
+                 "radio": "radio: a station as the tape",
                  **{f"audio_{_ch}": f"audio rack: {_ch}" for _ch in CHANNELS},
                  **{f"rack_{_v}": f"audio rack: {VOICE_LABELS[_v]} voice" for _v in VOICES},
                  **{f"mc_{_t}": f"Model:Cycles: track {_t} ({DRUM_LABELS[MC_ROLE[_t]]})"
@@ -1224,6 +1307,8 @@ class VideoBackdrop(QWidget):
         self.child = child
         self.frames = 0             # paints so far (the stats HUD reads the rate)
         self.current = None         # path of the video now looping
+        self.pinned = None          # a looped video's path while its picture is held on its
+                                    # sound (Main._loop_picture): no random clip, no jump
         self.input = None           # live capture device while video in is on
         self._input_opts = None     # its capture mode
         self.source2 = None         # a second capture device (the webcam), kept open
@@ -1321,7 +1406,7 @@ class VideoBackdrop(QWidget):
         possible. Rescans the folder, so new files are picked up without a
         restart."""
         files = list(self.videos_fn())
-        if self.source is None or not files:
+        if self.source is None or not files or self.pinned is not None:
             return None
         files = [f for f in files if f != DEFAULT_VIDEO] or files
         pool = [f for f in files if f != self.current] or files
@@ -1373,8 +1458,9 @@ class VideoBackdrop(QWidget):
         self.shader_path = Path(path) if path else None    # remembered for the log
 
     def jump(self):
-        """Seek the backdrop video to a random position (no-op without video)."""
-        if self.source is not None and not self.input:
+        """Seek the backdrop video to a random position (no-op without video,
+        or while a looped video holds the picture)."""
+        if self.source is not None and not self.input and self.pinned is None:
             self.source.jump()
 
     def paintEvent(self, _event):
@@ -1444,6 +1530,44 @@ class SeekSlider(QSlider):
         super().mousePressEvent(event)
 
 
+def loop_icon(color):
+    """The loop column's sign: two arrows chasing each other round, in
+    `color` (a QColor or its name)."""
+    pm = QPixmap(32, 32)
+    pm.fill(Qt.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.Antialiasing)
+    col = QColor(color)
+    pen = QPen(col, 3.4)
+    pen.setCapStyle(Qt.RoundCap)
+    c, r = 16.0, 10.0
+    for a0 in (40.0, 220.0):
+        p.setPen(pen)
+        p.setBrush(Qt.NoBrush)
+        p.drawArc(QRectF(c - r, c - r, 2 * r, 2 * r), int(a0 * 16), int(110 * 16))
+        a = math.radians(a0 + 110.0)                      # the arc's end: its arrow head
+        tip = QPointF(c + r * math.cos(a), c - r * math.sin(a))
+        along = QPointF(-math.sin(a), -math.cos(a))
+        out = QPointF(math.cos(a), -math.sin(a))
+        p.setPen(Qt.NoPen)
+        p.setBrush(col)
+        p.drawPolygon(QPolygonF([tip + along * 7.0, tip + out * 5.0 - along * 1.5,
+                                 tip - out * 5.0 - along * 1.5]))
+    p.end()
+    return QIcon(pm)
+
+
+class RadioList(QTreeWidget):
+    """The Radio tab's stations: star, name, country, bitrate and, when the
+    pane is wide enough to spare the room, the genres (a row's tip has them
+    either way)."""
+    GENRES_COL, GENRES_FROM = 4, 430            # the column, and the width it shows from
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self.setColumnHidden(self.GENRES_COL, self.viewport().width() < self.GENRES_FROM)
+
+
 class SetTree(QTreeWidget):
     """A folder of sets as a tree with tri-state checkboxes: every subfolder
     of `root` is a node, its files are leaves, loose files in the root form
@@ -1456,36 +1580,163 @@ class SetTree(QTreeWidget):
     the folder named `first_run_folder` is ticked, or everything when that
     is None or no such folder exists.
 
+    Folders from anywhere on the disk can be listed too (add_folder(), kept
+    in the settings; a right-click takes one off the list again): a node
+    each, marked with an arrow, their files as they are where they are,
+    unticked until ticked.
+
+    With `loops` a column before the names holds a loop sign per file, and
+    the tempo its name states (set_tempo() for one found later): a click
+    there asks for that file's loop (`loop_clicked`), set_loop() shows what
+    became of it.
+
     Signals: `changed` after any tick, `activated(path)` on a double-click
-    on a file."""
+    on a file, `loop_clicked(path)`."""
     changed = Signal()
     activated = Signal(str)
+    loop_clicked = Signal(str)
 
-    def __init__(self, root, exts, settings, key, first_run_folder=None):
+    LOOP_COL = 1
+    LINK_ROLE = Qt.UserRole + 1                 # a listed folder's node: its path
+    NODE_ROLE = Qt.UserRole + 2                 # a node's own name, for what stays open
+    LOOP_COLORS = {None: QColor(242, 233, 229, 70), "on": QColor(255, 130, 60),
+                   "armed": QColor(190, 110, 70), "wait": QColor(255, 205, 120)}
+    LOOP_TIPS = {None: "Loop this file on the clock's bar",
+                 "on": "Looping: a click stops it on the bar",
+                 "armed": "The loop, waiting: it starts with the clock (Shift+N); a click "
+                          "lets it go",
+                 "wait": "Reading the file and fitting it to the tempo..."}
+
+    def __init__(self, root, exts, settings, key, first_run_folder=None, loops=False):
         super().__init__()
         self.root, self.exts = Path(root), tuple(exts)
         self.settings, self.key = settings, key
         self.first_run_folder = first_run_folder
+        self.loops = bool(loops)
         self.setHeaderHidden(True)
         self.setRootIsDecorated(True)
         self.setUniformRowHeights(True)
         self._loading = False
         self._seen = None
         self.total = 0
+        self._items = {}                            # path -> its leaf
+        self._tempo = {}                            # path -> (bpm, where from), found since
+        self._loop = (None, None)                   # (path, state) of the loop's file
+        if self.loops:
+            self.setColumnCount(2)
+            hdr = self.header()
+            hdr.setStretchLastSection(False)
+            hdr.setMinimumSectionSize(20)
+            hdr.setSectionResizeMode(0, QHeaderView.Stretch)
+            hdr.setSectionResizeMode(self.LOOP_COL, QHeaderView.Fixed)
+            hdr.resizeSection(self.LOOP_COL, 64)
+            hdr.moveSection(self.LOOP_COL, 0)       # before the names and their ticks
+            self._icons = {k: loop_icon(c) for k, c in self.LOOP_COLORS.items()}
+            self.itemClicked.connect(self._on_click)
+            # the loop column's tip (a row's own once it has been looped or
+            # its tempo found); a name's tip is its path
+            self.setToolTip("The sign before a name loops that file on the clock's bar, at "
+                            "the clock's tempo; the number is the tempo its name states "
+                            "(found from the sound when there is none, once it is looped)")
+        self.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.customContextMenuRequested.connect(self._menu)
         self.itemChanged.connect(self._on_changed)
         self.itemDoubleClicked.connect(self._on_double_click)
 
-    # -- names are paths relative to the root, so two sets may share a filename
+    # -- names are paths relative to the root, so two sets may share a filename;
+    # a file of a listed folder goes by its whole path
     def name(self, path):
         try:
             return Path(path).relative_to(self.root).as_posix()
         except ValueError:
-            return Path(path).name
+            return Path(path).as_posix()
+
+    # -- folders from elsewhere on the disk
+    def folders(self):
+        """The listed folders that are still there."""
+        return [Path(f) for f in self._setting("folders", []) or [] if f and Path(f).is_dir()]
+
+    def add_folder(self, folder):
+        cur = [str(f) for f in self._setting("folders", []) or [] if f]
+        if str(Path(folder)) not in cur and Path(folder).resolve() != self.root.resolve():
+            self.settings.setValue(f"{self.key}/folders", cur + [str(Path(folder))])
+        self.refresh()
+
+    def remove_folder(self, folder):
+        cur = [str(f) for f in self._setting("folders", []) or [] if f]
+        self.settings.setValue(f"{self.key}/folders", [f for f in cur if f != str(folder)])
+        self.refresh()
+
+    def _menu(self, pos):
+        item = self.itemAt(pos)
+        link = item.data(0, self.LINK_ROLE) if item is not None else None
+        if not link:
+            return
+        menu = QMenu(self)
+        act = menu.addAction("Take this folder off the list (its files stay on the disk)")
+        if menu.exec(self.viewport().mapToGlobal(pos)) is act:
+            self.remove_folder(link)
+
+    # -- the loop column
+    def _loop_cell(self, item, state=None):
+        path = item.data(0, Qt.UserRole)
+        bpm, src = self._tempo.get(path) or (gacha_loop.name_bpm(Path(path).name), "name")
+        col = self.LOOP_COL
+        item.setIcon(col, self._icons[state])
+        item.setText(col, f"{bpm:.0f}" if bpm else "")
+        item.setForeground(col, QBrush(self.LOOP_COLORS[state] if state
+                                       else QColor(242, 233, 229, 167)))
+        f = item.font(col)
+        f.setBold(state == "on")
+        item.setFont(col, f)
+        where = {"name": "its name says", "tag": "the file's tag says",
+                 "length": "read off its length and its rhythm"}.get(src, "")
+        item.setToolTip(col, self.LOOP_TIPS[state]
+                        + (f" \u00b7 {bpm:.1f} bpm, {where}" if bpm
+                           else " \u00b7 its tempo is found when it is looped"))
+
+    def set_tempo(self, path, bpm, source):
+        """The tempo found for a file (gacha_loop.detect), into its row."""
+        self._tempo[str(path)] = (float(bpm), source)
+        item = self._items.get(str(path))
+        if item is not None and self.loops:
+            self._loop_cell(item, self._loop[1] if self._loop[0] == str(path) else None)
+
+    def set_loop(self, path, state):
+        """The loop's file and what it is doing ("on", "armed", "wait"),
+        or (None, None): one row lit at the most."""
+        new = (str(path), state) if path and state else (None, None)
+        if new == self._loop or not self.loops:
+            return
+        old, self._loop = self._loop, new
+        if old[0] and old[0] != new[0] and old[0] in self._items:
+            self._loop_cell(self._items[old[0]], None)
+        if new[0] and new[0] in self._items:
+            self._loop_cell(self._items[new[0]], new[1])
+
+    def files_near(self, path):
+        """The files of `path`'s folder, in the list's order."""
+        item = self._items.get(str(path))
+        node = item.parent() if item is not None else None
+        if node is None:
+            return []
+        return [node.child(i).data(0, Qt.UserRole) for i in range(node.childCount())]
+
+    def select(self, path):
+        item = self._items.get(str(path))
+        if item is not None:
+            self.setCurrentItem(item)
+            self.scrollToItem(item)
+
+    def _on_click(self, item, col):
+        if col == self.LOOP_COL and item.data(0, Qt.UserRole):
+            self.loop_clicked.emit(item.data(0, Qt.UserRole))
 
     def _files(self, folder):
-        return sorted((p for p in folder.iterdir()
-                       if p.is_file() and p.suffix.lower() in self.exts),
-                      key=lambda p: p.name.lower())
+        with os.scandir(folder) as it:                # no stat per file: a folder may hold thousands
+            names = [e.name for e in it
+                     if e.name.lower().endswith(self.exts) and e.is_file()]
+        return [folder / n for n in sorted(names, key=str.lower)]
 
     def _leaves(self):
         out = []
@@ -1531,41 +1782,81 @@ class SetTree(QTreeWidget):
             first_run = saved is None
             checked = set() if first_run else set(saved)
 
+        open_nodes = {self.topLevelItem(i).data(0, self.NODE_ROLE)
+                      for i in range(self.topLevelItemCount())
+                      if self.topLevelItem(i).isExpanded()}
         self._loading = True
         self.clear()
+        self._items = {}
         self.root.mkdir(exist_ok=True)
         folders = sorted((p for p in self.root.iterdir()
                           if p.is_dir() and not p.name.startswith(".")),
                          key=lambda p: p.name.lower())
-        groups = [(f.name, self._files(f)) for f in folders]
+        groups = [(f.name, self._files(f), None) for f in folders]
         loose = self._files(self.root)
         if loose:
-            groups.append(("(loose files)", loose))
-        groups = [(l, f) for l, f in groups if f]
-        has_first = any(l == self.first_run_folder for l, _ in groups)
+            groups.append(("(loose files)", loose, None))
+        for f in self.folders():                      # listed from elsewhere on the disk
+            try:
+                groups.append((f"{f.name} \u2197", self._files(f), str(f)))
+            except OSError:
+                pass
+        groups = [(l, f, link) for l, f, link in groups if f]
+        has_first = any(l == self.first_run_folder for l, _f, _k in groups)
 
-        for label, files in groups:
-            node = QTreeWidgetItem(self, [f"{label}  ({len(files)})"])
-            node.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable
-                          | Qt.ItemIsUserCheckable | Qt.ItemIsAutoTristate)
+        # the rows are made off the tree and handed over a folder at a time:
+        # put in one by one, ten thousand files took seconds
+        nodes = []
+        leaf = Qt.ItemIsEnabled | Qt.ItemIsSelectable | Qt.ItemIsUserCheckable
+        idle = self._icons[None] if self.loops else None
+        for label, files, link in groups:
+            node = QTreeWidgetItem([f"{label}  ({len(files)})"])
+            node.setFlags(leaf | Qt.ItemIsAutoTristate)
             node.setData(0, Qt.UserRole, "")
-            names = [self.name(f) for f in files]
+            node.setData(0, self.NODE_ROLE, link or label)
+            if link:
+                node.setData(0, self.LINK_ROLE, link)
+                node.setToolTip(0, f"{link}\nA folder listed from elsewhere on the disk; "
+                                   "right-click to take it off the list")
+                names = [f.as_posix() for f in files]
+            else:
+                names = [self.name(f) for f in files]
             old = [n for n in names if n in seen]
-            if first_run:
+            if link:                                  # its files are ticked one by one
+                new_on = False
+            elif first_run:
                 new_on = (label == self.first_run_folder) or not has_first
             else:
                 new_on = bool(old) and all(n in checked for n in old)
+            kids = []
             for f, n in zip(files, names):
-                it = QTreeWidgetItem(node, [f.name])
-                it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable
-                            | Qt.ItemIsUserCheckable)
-                it.setData(0, Qt.UserRole, str(f))
-                it.setToolTip(0, str(f))
-                on = (n in checked) if n in seen else new_on
+                path = str(f)
+                it = QTreeWidgetItem([f.name])
+                it.setFlags(leaf)
+                it.setData(0, Qt.UserRole, path)
+                it.setToolTip(0, path)
+                on = (n in checked) if (link or n in seen) else new_on
                 it.setCheckState(0, Qt.Checked if on else Qt.Unchecked)
-            node.setExpanded(False)
-        self._seen = {self.name(f) for _, fs in groups for f in fs}
-        self.total = len(self._seen)
+                self._items[path] = it
+                if self.loops:                        # the plain cell: the sign, the name's tempo
+                    it.setIcon(self.LOOP_COL, idle)
+                    bpm = self._tempo.get(path) or gacha_loop.name_bpm(f.name)
+                    if bpm:
+                        it.setText(self.LOOP_COL, f"{bpm[0] if isinstance(bpm, tuple) else bpm:.0f}")
+                kids.append(it)
+            node.addChildren(kids)
+            nodes.append(node)
+        self.setUpdatesEnabled(False)
+        self.addTopLevelItems(nodes)
+        for node in nodes:
+            node.setExpanded(node.data(0, self.NODE_ROLE) in open_nodes)
+        self.setUpdatesEnabled(True)
+        if self.loops and self._loop[0] in self._items:   # the loop's own row, as it was
+            self._loop_cell(self._items[self._loop[0]], self._loop[1])
+        # the root's own files are remembered as seen; a listed folder's are
+        # not (thousands of names, and they never follow their folder's tick)
+        self._seen = {self.name(f) for _, fs, link in groups for f in fs if not link}
+        self.total = sum(len(fs) for _, fs, _k in groups)
         self.settings.setValue(f"{self.key}/seen", sorted(self._seen))
         self._loading = False
         self._on_changed()
@@ -2334,7 +2625,8 @@ class Main(QMainWindow):
         # moments of the show, in RAM; each one also lands in videos/ as a set
         # folder named after tonight, so tomorrow the takes are backdrops
         self.takes = TakeStore(parent=self, archive_dir=VIDEOS_DIR /
-                               f"takes_{time.strftime('%Y%m%d')}")
+                               f"takes_{time.strftime('%Y%m%d')}",
+                               audio_dir=SAMPLES_DIR / f"takes_{time.strftime('%Y%m%d')}")
         self.takes.saved.connect(self._take_saved)
         # the live section engine: material carved from the takes, sections
         # rendered on a thread, played by the audio thread's SectionPlayer
@@ -2350,11 +2642,41 @@ class Main(QMainWindow):
         self._perf_poll_n = 0
         self._perf_busy = None                      # ("section"|"shot", key) rendering now
         self._perf_result = None                    # set by the render thread
+        # the loop (gacha_loop): a file of the lists looped on the clock's bar
+        self._loop_key = None                       # its path, from the click on
+        self._loop_video = False                    # ...and whether it is a video
+        self._loop_job = None                       # (path, tempo, fit, speed, rate, replace, octave) asked
+        self._loop_fit = None                       # ...and the one the engine has
+        self._loop_info = None                      # (gacha_loop.Source, octave, the clock's beats)
+        self._loop_results = deque()                # from the loader threads
+        self._loop_sources = {}                     # (path, rate) -> Source: the last few read
+        self._loop_state = None                     # the engine's word on it, last poll
+        self._loop_tempo_t = 0.0                    # when the clock's tempo left the fit's
+        self._loop_tempo_bpm = 0.0
+        self._loop_pic = None                       # the video whose picture the loop holds
+        self._loop_pic_t = 0.0                      # ...last sought to its place
+        self.loop_ui = {}                           # "samples" / "videos" -> (fit, speed, status)
+        # the radio (gacha_radio): a station of the internet as the tape
+        self.radio_api = gacha_radio.RadioBrowser()
+        self._radio_station = None                  # the station on (gacha_radio.slim's dict)
+        self._radio_sent = None                     # (stream, url, when) last handed to the engine
+        self._radio_results = deque()               # from the directory's threads
+        self._radio_pending = 0                     # ...still out
+        self._radio_query = 0                       # the search last asked, by number
+        self._radio_asked = (None, 0.0)             # ...its filters and when (Enter and a menu
+                                                    # both ask: once)
+        self._radio_found = []                      # its stations, kept under the starred view
+        self._radio_lists = False                   # the genres and the countries are asked for
+        self._radio_titled = None                   # the title logged for the station on
+        self._radio_moved_ab = False                # tuning in put the pedal on A
+        self._radio_timer = QTimer(self)            # the answers, the engine's word on the station
+        self._radio_timer.timeout.connect(self._poll_radio)
         self._perf_want = False                     # play the next result as soon as it lands
         self._shuffle_queue = []                    # parts asked for a shuffle, in turn
         self._shuffle_landing = []                  # parts handed to the player, not yet on the bar
         self._auto_fx_pending = None                # (style, seed) for the racks as a section lands
         self._auto_song = None                      # auto song's plan for the section playing, see _auto_song_plan
+        self._auto_song_moves = []                  # its decay rides in the engine, with auto fx's moves
         self._auto_fx_lfos = {}                     # LFO slot -> the group ("stems", "drums") that filled it
         self._auto_fx_gest = None                   # gacha_fx.Gestures: the moves, run by the engine
         self._auto_fx_shown = set()                 # grid cells showing a move
@@ -2417,13 +2739,15 @@ class Main(QMainWindow):
         self.outputs_list.itemDoubleClicked.connect(self._play_item)
         # libraries: one node per set folder, tri-state checkboxes
         self.samples_tree = SetTree(SAMPLES_DIR, AUDIO_EXTS, self.settings,
-                                    "samples", first_run_folder="default")
+                                    "samples", first_run_folder="default", loops=True)
         self.samples_tree.activated.connect(self._play_path)
         self.samples_tree.changed.connect(self._on_samples_changed)
+        self.samples_tree.loop_clicked.connect(lambda p: self.loop_toggle(p, video=False))
         self.videos_tree = SetTree(VIDEOS_DIR, VIDEO_EXTS, self.settings,
-                                   "videos", first_run_folder="(loose files)")
+                                   "videos", first_run_folder="(loose files)", loops=True)
         self.videos_tree.activated.connect(self._show_video)
         self.videos_tree.changed.connect(self._on_videos_changed)
+        self.videos_tree.loop_clicked.connect(lambda p: self.loop_toggle(p, video=True))
 
         refresh_btn = QPushButton("Refresh")
         refresh_btn.setObjectName("small")
@@ -2443,19 +2767,26 @@ class Main(QMainWindow):
             box.addWidget(tree, stretch=1)
             box.addWidget(status)
             if tree is self.videos_tree:
+                box.addLayout(self._build_loop_row("videos"))
                 box.addLayout(self._build_fetch_row())
+                box.addLayout(self._build_split_row())
             else:
+                box.addLayout(self._build_loop_row("samples"))
                 box.addLayout(self._build_prep_row())
             w = QWidget()
             w.setLayout(box)
             tabs.addTab(w, title)
+        tabs.addTab(self._build_radio(), "Radio")
         tabs.addTab(self.outputs_list, "Outputs")
         tabs.addTab(self._scrolling(self._build_mixer()), "Mixer")
         # the lists pane is 40 % of the interface: pages scroll rather
         # than force the pane wide
         for i in range(tabs.count()):
-            if tabs.tabText(i) in ("Samples", "Videos"):
+            if tabs.tabText(i) in ("Samples", "Videos", "Radio"):
                 tabs.widget(i).setMinimumWidth(1)
+        self.lists_tabs = tabs
+        tabs.currentChanged.connect(self._lists_tab_changed)   # the Radio tab asks the
+                                                               # directory when first seen
         right_min = 300
 
         # ---------- player bar ----------
@@ -2661,6 +2992,15 @@ class Main(QMainWindow):
         for ch in ALL_CHANNELS:
             self.actions[f"focus_{ch}"] = lambda ch=ch: self.afx_focus.setCurrentText(ch)
         self.actions["inserts"] = self.vst_bypass.toggle
+        self.actions.update({"loop": self.loop_key,
+                             "loop_next": lambda: self.loop_step(1),
+                             "loop_prev": lambda: self.loop_step(-1),
+                             "loop_stretch_next": lambda: self._loop_combo_next(0),
+                             "loop_speed_next": lambda: self._loop_combo_next(1)})
+        self.actions.update({"radio": self.radio_toggle,
+                             "radio_next": lambda: self.radio_step(1),
+                             "radio_prev": lambda: self.radio_step(-1),
+                             "radio_vol": self._frac_setter(self.radio_vol)})
         for k, cb in self.vfx_on.items():
             self.actions[f"vfx_{k}"] = cb.toggle
         for name, cb in self.shader_on.items():
@@ -2704,7 +3044,7 @@ class Main(QMainWindow):
         # knobs, are read by _lfo_get on their own terms)
         self.knob_widgets = {"volume": self.vol, "sync": self.through_sync,
                              "shader_mix": self.shader_mix, "ab": self.perf_ab,
-                             "rep_pos": self.rep_pos}
+                             "rep_pos": self.rep_pos, "radio_vol": self.radio_vol}
         self.knob_widgets.update({f"grade_{k}": sp for k, sp in self.grade.items()})
         self.knob_widgets.update({f"fx_{k}": sp for k, sp in self.vfx.items()})
         self.knob_widgets.update({f"canvas_{k}": sp for k, sp in self.canvas_knobs.items()})
@@ -2894,7 +3234,8 @@ class Main(QMainWindow):
         if la is not None and la.running:
             st = la.stats()
             db = lambda p: f"{20 * math.log10(max(p, 1e-5)):4.0f} dB"
-            src = f"in {db(st['in_peak'])}" if la.in_name else "no input"
+            tag = "in" if la.in_name else "radio" if self._radio_station is not None else ""
+            src = f"{tag} {db(st['in_peak'])}" if tag else "no input"
             mode = st.get("mode") or "audio"
             parts.append(f"audio {mode}  {src}  out {db(st['out_peak'])}")
             parts.append(f"      dsp {100 * st['load']:4.1f} %  peak {100 * st['peak']:4.0f} %  "
@@ -3151,6 +3492,9 @@ class Main(QMainWindow):
              "fit in RAM as they are)"),
             ("Fetch (Videos tab) / gacha_fetch.py",
              "a clip from the web into videos/ with yt-dlp, then transcoded"),
+            ("Split (Videos tab) / gacha_split.py",
+             "a long video (a film, a tape) cut into parts of so many seconds, as the set "
+             "folder videos/&lt;name&gt;/, so the ticks choose which stretches a show may use"),
             ("gacha_transcode.py",
              "every backdrop video to 1080p MJPEG, where a seek lands in 15 ms instead of "
              "stalling the picture on the downbeat"),
@@ -4127,9 +4471,18 @@ All three sit next to the program.</li>
         saved = self.settings.value("midi/map", "")
         if saved:
             try:
-                for ident, text in json.loads(saved).items():
+                data = json.loads(saved)
+                for ident, text in data.items():
                     if ident in self.midi_map and (text == "" or parse_binding(text)):
                         self.midi_map[ident] = text
+                # a decay row the saved map does not know has its stock binding:
+                # where a saved row already uses that control it comes up
+                # unbound (a knob resting at 0 would cut the samples to a click);
+                # the loop's rows the same (LATE_ROWS)
+                used = {self.midi_map[i] for i in data if self.midi_map.get(i)}
+                for ident in LATE_ROWS:
+                    if ident not in data and self.midi_map.get(ident) in used:
+                        self.midi_map[ident] = ""
             except (ValueError, AttributeError):
                 pass
         ticked = self.settings.value("midi/ports", None)
@@ -4735,7 +5088,8 @@ All three sit next to the program.</li>
             return self.lfo_rows[int(ident[4:]) - 1]["on"].isChecked()
         if ident.startswith("afx_") and ident.count("_") == 1:      # the focused rack
             sp = self.afx.get((self.afx_focus.currentText(), ident[4:]))
-            return None if sp is None else self._frac_of(sp)
+            # (a greyed cell, the live input's decay: nothing there, the fader without a head)
+            return None if sp is None or not sp.isEnabled() else self._frac_of(sp)
         if ident == "avol":
             sp = self.afx.get((self.afx_focus.currentText(), "vol"))
             return None if sp is None else self._frac_of(sp)
@@ -4834,6 +5188,14 @@ All three sit next to the program.</li>
                 sp.setToolTip(f"{ch}: {tip}")
                 sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
                 sp.valueChanged.connect(lambda v, ch=ch, key=key: self._apply_afx(ch, key, v))
+                if key in AT_SOURCE and ch == "live":      # the input through: no samples
+                    sp.setEnabled(False)
+                    sp.setToolTip("live: the input through has no samples to cut; the "
+                                  "decay is the stems' and the voices'")
+                elif key == "decayrnd" and ch == LOOP:     # its hits keep its decay's length
+                    sp.setEnabled(False)
+                    sp.setToolTip("loop: the decay random is the stems' and the voices'; "
+                                  "the loop's hits keep the length its decay gives them")
                 self.afx[(ch, key)] = sp
                 grid.addWidget(sp, r, c + 1)
         grid.setColumnStretch(0, 0)
@@ -4855,9 +5217,9 @@ All three sit next to the program.</li>
         return b
 
     def _tab_audio_fx(self):
-        """The racks as grids: a column per channel (the live input and the
-        four stems), then one per drum voice, a row per effect plus the
-        volume."""
+        """The racks as grids: a column per channel (the live input, the
+        four stems and the looped file), then one per drum voice, a row per
+        effect plus the volume."""
         self.afx = {}
 
         def plain(ch):
@@ -4866,7 +5228,7 @@ All three sit next to the program.</li>
             return hdr
         outer = QVBoxLayout()
         outer.setContentsMargins(0, 0, 0, 0)
-        outer.addLayout(self._afx_grid(CHANNELS, plain))
+        outer.addLayout(self._afx_grid(CHANNELS + (LOOP,), plain))
         voices_lbl = QLabel("drum voices: each through its own rack, gated by its switch "
                             "before it (a delay rings out after the mute), then summed into "
                             "the drums channel above, its rack and F1")
@@ -4880,14 +5242,28 @@ All three sit next to the program.</li>
         self.afx_focus.setToolTip("The channel the focused knob rows of the Controls tab "
                                   "act on; the focus buttons switch it from a controller")
         off_btn = QPushButton("all effects off")
-        off_btn.setToolTip("Every effect knob back to 0; volumes stay")
+        off_btn.setToolTip("Every effect knob back to 0 and every decay to 1 (the samples "
+                           "whole); volumes stay")
         off_btn.clicked.connect(self._afx_all_off)
         hint = self._info("0 = bypassed, small = a little on top of the dry sound, 1 = fully "
-                      "wet; pitch is off in the middle. The live rack takes the live "
+                      "wet; pitch is off in the middle. The decay is the other way round: "
+                      "1 is off (every sample whole), lower and each hit, chop, one-shot "
+                      "and layer loop is cut shorter from its start, down to the shortest "
+                      "setting (10 ms) at 0, before the effects, so a delay or a reverb "
+                      "rings on; the drums knob shortens the whole kit, a voice's knob "
+                      "that voice further. The decay random under it leaves that to "
+                      "chance, in time: 0 nothing; higher, that share of the samples "
+                      "(every one at 1) is cut short, each drawing at its start how "
+                      "short and again every time the loop comes round. The live rack "
+                      "takes the live "
                       "input, the four stem racks take the section engine and any song "
                       "played (the stream opens at launch on the chosen output); the "
                       "voice racks take the section's drums, one voice each (a song's "
-                      "drums go straight to the drums rack).")
+                      "drums go straight to the drums rack). The loop rack takes the "
+                      "file looped from the Samples or the Videos list (the loop sign "
+                      "before a name): its volume is the loop's level, its decay closes "
+                      "each of the loop's hits; it is not under the A/B pedal and has no "
+                      "F key.")
         row = QHBoxLayout()
         row.setContentsMargins(8, 0, 8, 8)
         row.addWidget(self._row([("focused channel", self.afx_focus)]))
@@ -4980,14 +5356,39 @@ All three sit next to the program.</li>
         """The settings block into every rack (gacha_fx.FX_SET, read per
         block), and remembered."""
         st = self.settings.setValue
+        vals = {}
         for ident, _fx, _label, kind, lo, *_r in FX_SETTINGS:
             w = self.fxset[ident]
             if kind == "list":
-                FX_SET[ident] = dict(lo).get(w.currentText(), FX_SET[ident])
+                vals[ident] = dict(lo).get(w.currentText(), FX_SET[ident])
                 st(f"afx/{ident}", w.currentText())
             else:
-                FX_SET[ident] = float(w.value())
+                vals[ident] = float(w.value())
                 st(f"afx/{ident}", w.value())
+        self._engine_set("fx_set", FX_SET, vals)
+
+    # the settings dicts the audio engine reads per block, by LiveAudio's name
+    # for its own copy (the engine is another process: gacha_audioproc)
+    ENGINE_SETS = (("fx_set", FX_SET), ("frag_set", FRAGMENTS), ("freeze_set", FREEZE))
+
+    def _engine_set(self, name, local, vals):
+        """`vals` into `local`, this process's copy of one of ENGINE_SETS,
+        and those that changed into the engine's (a knob under an LFO comes
+        through here a hundred times a second)."""
+        la = getattr(self, "through", None)
+        remote = getattr(la, name) if la is not None else None
+        for k, v in vals.items():
+            if k not in local or local[k] != v:
+                local[k] = v
+                if remote is not None:
+                    remote[k] = v
+
+    def _push_engine_sets(self):
+        """Every one of ENGINE_SETS whole into a freshly opened stream."""
+        for name, local in self.ENGINE_SETS:
+            remote = getattr(self.through, name)
+            for k, v in local.items():
+                remote[k] = v
 
     # ---------- master inserts (VST3) ----------
     def _vst_section(self):
@@ -5310,12 +5711,15 @@ All three sit next to the program.</li>
     def _afx_all_off(self):
         for (ch, key), sp in self.afx.items():
             if key != "vol":
-                sp.setValue(0.0)
+                sp.setValue(AFX_REST[key])                # 0, the decay 1: the samples whole
 
     def _afx_focused(self, key):
-        """x -> the focused channel's knob `key`."""
+        """x -> the focused channel's knob `key` (a greyed cell is no knob:
+        the live input's decay, the loop's decay random)."""
         def set_frac(x):
-            self._frac_setter(self.afx[(self.afx_focus.currentText(), key)])(x)
+            sp = self.afx[(self.afx_focus.currentText(), key)]
+            if sp.isEnabled():
+                self._frac_setter(sp)(x)
         return set_frac
 
     def _tab_perform(self):
@@ -5617,10 +6021,18 @@ All three sit next to the program.</li>
             "boxes right away so the next is rendered ahead and lands on the bar. On the "
             "way it takes a stem out for a beat, half a bar, a bar or two (the drums "
             "mostly, the layers, the chops or the events), one at a time, on the quantize "
-            "grid like F1 to F4; rarely it holds the repeat (the bar again, a cell of 1/2 "
+            "grid like F1 to F4; it rides a stem's decay (how long its samples play) for "
+            "one, two or four bars, closing up to a bar line, cut short and opening from "
+            "one, or held short between two, the stem whole again on the line (the drums "
+            "mostly: the kit down to clicks and back); the knob itself is not moved, its "
+            "cell in the Audio FX grid shows the decay in force, and what you set on it "
+            "still counts; in a pass without that ride it may raise a stem's decay random "
+            "instead (that share of its samples cut short at random lengths: held, "
+            "rising to a bar line or falling from one), the drums or the chops mostly; "
+            "rarely it holds the repeat (the bar again, a cell of 1/2 "
             "to 1/16 twice, or the run from the bar down to 1/64 and back up), freezes "
             "the mix for an eighth, or fires a burst. The drum style, "
-            "the feel and the racks are left alone (auto fx is the racks), a stem you "
+            "the feel and the racks' knobs are left alone (auto fx is the racks), a stem you "
             "muted too, and nothing it holds crosses the change. A section you start or "
             "stop, a break you press or a rewind's re-drop start a new plan; unticked, "
             "what it holds is let go. The log says every move, the status the bars left. "
@@ -5674,9 +6086,19 @@ All three sit next to the program.</li>
             "snare into the echo "
             "on the fourth beat of the even bars for dub, the codec on the snare for a "
             "16th here and there for glitch, drive on the kick for gabber, the hats' "
-            "highpass rising over the last four bars for house. Their racks sit before "
+            "highpass rising over the last four bars for house. The voices' decay too "
+            "(how long each hit plays): the hats held to a tick for minimal, the whole kit "
+            "short for electro, an LFO closing the hats over the bar, the snare choked "
+            "for a 16th for glitch, the kick shortening over the last bar and whole again "
+            "on the one; a move closes a decay by its amount and its cell shows the decay "
+            "in force. And the decay random for the styles that live on irregular hits "
+            "(the hats and the stutter cut short at random for glitch, idm and footwork, "
+            "lighter for the breaks and the machine styles, none for dub, jazz or "
+            "motorik): as moves, the knob itself never written, the random in force the "
+            "larger of your knob and the move. Their racks sit before "
             "the drums bus, so a stem move and a voice move stack. Unticked, the voices' "
-            "effect knobs go to 0, its LFOs off, its moves stopped. Remembered.")
+            "effect knobs go to 0 and their decays to 1, its LFOs off, its moves stopped. "
+            "Remembered.")
         self.perf_auto_fx_drums.setChecked(
             self.settings.value("perform/auto_fx_drums", False, type=bool))
         self.perf_auto_fx_drums.toggled.connect(lambda on: self._auto_fx_changed("drums", on))
@@ -6072,8 +6494,8 @@ All three sit next to the program.</li>
         self.perf_quant.currentTextChanged.connect(self._quant_changed)
         reset_btn = QPushButton("all in (Shift+F8)")
         reset_btn.setToolTip("Every stem and every drum voice back in, no solo anywhere, "
-                             "the voice racks' effects off and their volumes at 1; the "
-                             "stems' racks are left as set")
+                             "the voice racks' effects off and their decays and volumes at "
+                             "1; the stems' racks are left as set")
         reset_btn.clicked.connect(self._voices_reset)
         form.insertRow(drums_at + 1, "Quantize",            # under the Drums row
                        self._row([("", self.perf_quant), ("", reset_btn)]))
@@ -7428,7 +7850,9 @@ All three sit next to the program.</li>
     # ---------- the clip by hand (MIDI) ----------
     def _show_clip(self, path):
         """Put `path` on screen now; the automatic switching starts its count
-        from here. Nothing while a video input is on."""
+        from here. Nothing while a video input is on. A looped video's
+        picture lets go for it."""
+        self._loop_pic_release()
         if self.backdrop.set_video(path, random_start=self.video_jump.isChecked()) is None:
             return
         self._live_switch_t = time.monotonic()
@@ -7807,7 +8231,9 @@ All three sit next to the program.</li>
             "ticked, every take not yet on disk is written by ffmpeg as a mov "
             "with its sound, a progress window showing; unticked they are "
             "forgotten. The Perform tab's save takes button writes them earlier, "
-            "between pieces. Remembered.")
+            "between pieces. A take with no picture (the radio's, or one made with the "
+            "video input off) is a wav in samples/takes_<date>/ instead, a set of the "
+            "Samples tab. Remembered.")
         self.keep_takes.setChecked(self.settings.value("takes/keep", True, type=bool))
         self.keep_takes.toggled.connect(lambda on: self.settings.setValue("takes/keep", on))
         self.level_takes = QCheckBox("level the takes: every take at -14 LUFS for the "
@@ -9331,6 +9757,376 @@ All three sit next to the program.</li>
         self.videos_status.setText(
             f"{n} / {self.videos_tree.total} videos selected, {how}")
 
+    # ---------- the loop: a file of the lists on the clock's bar ----------
+    LOOP_LEAD = 0.06            # s: started from silence, the bar is put this far ahead,
+                                # so the loop's first hit is whole
+    LOOP_OFF = 0.004            # the clock this far off the fit's tempo: fitted anew
+    LOOP_SETTLE = 0.4           # s the tempo must have held still before that
+
+    def _build_loop_row(self, kind):
+        """Under a list (`kind` "samples" or "videos"): how its files are
+        looped, the loop sign before a name: the fit, the reading of the
+        tempo, and what the loop is doing."""
+        sv = self.settings.value
+        stretch = QComboBox()
+        stretch.addItems(list(gacha_loop.STRETCHES))
+        default = "smooth" if kind == "videos" else "beats"
+        saved = str(sv(f"loop/{kind}_stretch", default))
+        stretch.setCurrentText(saved if saved in gacha_loop.STRETCHES else default)
+        stretch.setToolTip(
+            "How a looped file is brought to the clock's tempo. beats: its hits are found and "
+            "each one copied untouched to its place on the new grid (drum loops: the attacks "
+            "stay the file's own). smooth: Rubber Band, a stretch for sound that is not hits "
+            "(a voice, a chord, a video's sound); it softens drums a little and takes a "
+            "second or two. tape: the speed of a record, the pitch going with the tempo. "
+            "The loop playing is fitted again at once; remembered.")
+        speed = QComboBox()
+        speed.addItems(list(gacha_loop.SPEEDS))
+        saved = str(sv(f"loop/{kind}_speed", "auto"))
+        speed.setCurrentText(saved if saved in gacha_loop.SPEEDS else "auto")
+        speed.setToolTip(
+            "How the file's tempo is read against the clock's. auto: at the octave nearest "
+            "the clock (a 60 bpm loop under 120 plays as it is, over twice the bars; never "
+            "stretched by more than 1.41). x1: as found, a beat of the loop a beat of the "
+            "clock. x2: twice as fast as that. x1/2: half. Remembered.")
+        status = QLabel("")
+        status.setProperty("role", "sub")
+        status.setMinimumWidth(1)
+        for w in (stretch, speed):
+            w.currentTextChanged.connect(lambda _t, kind=kind: self._loop_settings(kind))
+        self.loop_ui[kind] = (stretch, speed, status)
+        lbl = QLabel("loop")
+        lbl.setProperty("role", "sub")
+        lbl.setToolTip("The loop sign before a name loops that file on the clock's bar, its "
+                       "sound brought to the clock's tempo (the number beside the sign is the "
+                       "file's own): one loop at a time, through the loop rack of the Audio FX "
+                       "tab, not under the A/B pedal. It starts and stops with the clock "
+                       "(Shift+N). Ctrl+L loops the selected file, Ctrl+. and Ctrl+, step "
+                       "through its folder on the bar.")
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 4, 0, 0)
+        row.addWidget(lbl)
+        row.addWidget(stretch)
+        row.addWidget(speed)
+        row.addWidget(status, stretch=1)
+        return row
+
+    def _loop_settings(self, kind):
+        stretch, speed, _st = self.loop_ui[kind]
+        self.settings.setValue(f"loop/{kind}_stretch", stretch.currentText())
+        self.settings.setValue(f"loop/{kind}_speed", speed.currentText())
+
+    def _loop_combo_next(self, i):
+        """The next entry of the loop's fit (0) or speed (1) menu, on the
+        list the loop is from (the Samples one with none)."""
+        self._combo_next(self.loop_ui["videos" if self._loop_video else "samples"][i])
+
+    def _loop_tree(self):
+        return self.videos_tree if self._loop_video else self.samples_tree
+
+    def _add_samples_folder(self):
+        folder = QFileDialog.getExistingDirectory(
+            self, "A folder of samples or loops to list", str(Path.home()))
+        if folder:
+            self.samples_tree.add_folder(folder)
+            self.log.appendPlainText(f"samples: {folder} listed (its files stay where they are)")
+
+    def loop_toggle(self, path, video=False):
+        """The loop sign of a file (or the loop key on it): that file
+        looped on the bar, in place of the loop playing if any; the loop's
+        own file: the loop off."""
+        la = self.through
+        if la is None or not la.running:
+            self.log.appendPlainText("loop: the audio output is not open (Settings tab)")
+            return
+        path = str(path)
+        if path == self._loop_key:
+            self.loop_off()
+            return
+        if self._loop_pic is not None:
+            self._loop_pic_release()
+        self._loop_key, self._loop_video = path, bool(video)
+        self._loop_fit = None
+        self._loop_ask(replace=False)
+
+    def loop_off(self):
+        """The loop stopped on the bar (at once with nothing to wait for)
+        and let go."""
+        la = self.through
+        if la is not None and la.running and self._loop_key is not None:
+            la.loop.stop(forget=True)
+            self.log.appendPlainText("loop: off")
+        self._loop_key, self._loop_job, self._loop_fit, self._loop_info = None, None, None, None
+        self._loop_pic_release()
+
+    def loop_key(self):
+        """Ctrl+L: the loop off when one is on, else the selected file of
+        the list in view looped."""
+        if self._loop_key is not None:
+            self.loop_off()
+            return
+        trees = sorted((self.samples_tree, self.videos_tree), key=lambda t: not t.isVisible())
+        for tree in trees:
+            item = tree.currentItem()
+            if item is not None and item.data(0, Qt.UserRole):
+                self.loop_toggle(item.data(0, Qt.UserRole), video=tree is self.videos_tree)
+                return
+        self.log.appendPlainText("loop: select a file in the Samples or the Videos list first")
+
+    def loop_step(self, delta):
+        """The next (or the previous) file of the loop's folder looped
+        instead, on the bar; with no loop, of the selected file's."""
+        tree, cur = self._loop_tree(), self._loop_key
+        if cur is None:
+            for t in sorted((self.samples_tree, self.videos_tree), key=lambda t: not t.isVisible()):
+                item = t.currentItem()
+                if item is not None and item.data(0, Qt.UserRole):
+                    tree, cur = t, item.data(0, Qt.UserRole)
+                    break
+        files = tree.files_near(cur) if cur else []
+        if not files:
+            self.log.appendPlainText("loop: select a file in the Samples or the Videos list first")
+            return
+        nxt = files[(files.index(cur) + delta) % len(files)] if cur in files else files[0]
+        tree.select(nxt)
+        if nxt != self._loop_key:
+            self.loop_toggle(nxt, video=tree is self.videos_tree)
+
+    def _loop_ask(self, replace):
+        """The loop's file read and fitted to the clock's tempo, on a
+        thread; `replace`: the same loop again (another tempo, another
+        fit), taken in place."""
+        la = self.through
+        stretch, speed, _st = self.loop_ui["videos" if self._loop_video else "samples"]
+        # the octave the playing loop is read at stays its own through a
+        # tempo change (auto would turn 4 bars into 8 at some tempo, mid
+        # loop); the speed menu moved, or another file: read anew
+        fit, keep = self._loop_fit, None
+        if replace and self._loop_info is not None and fit is not None \
+                and fit[0] == self._loop_key and fit[3] == speed.currentText():
+            keep = self._loop_info[1]
+        job = (self._loop_key, round(self.tempo.bpm, 1), stretch.currentText(),
+               speed.currentText(), int(la.sr), bool(replace), keep)
+        self._loop_job = job
+        threading.Thread(target=self._loop_work, args=(job,), daemon=True,
+                         name="gacha-loop").start()
+
+    def _loop_work(self, job):
+        """The loader thread: nothing of Qt here."""
+        path, bpm, stretch, speed, sr, _replace, keep = job
+        try:
+            src = self._loop_sources.get((path, sr))
+            if src is None:
+                src = gacha_loop.prepare(path, sr)
+            if keep is None:
+                k, beats = gacha_loop.fold(src.bpm, src.beats, bpm, speed)
+            else:
+                k, beats = keep, src.beats * 2.0 ** keep
+            y, hits = gacha_loop.render(src.x, sr, gacha_loop.loop_frames(beats, bpm, sr),
+                                        stretch, src.hits)
+            self._loop_results.append(("ok", job, src, k, beats, y, hits))
+        except Exception as e:
+            self._loop_results.append(("error", job, str(e) or type(e).__name__))
+
+    def _loop_play(self):
+        """The loop starts: on the bar of what runs (the section, the one
+        queued, the clock), or, from silence, with the clock, whose bar
+        starts with it."""
+        la = self.through
+        pl = la.player
+        if not (pl.playing or pl.pending is not None or self._clock_run):
+            t0 = self._link_bar_t0()
+            if t0 is None:
+                t0 = time.monotonic() + (0.0 if self._link_active() else self.LOOP_LEAD)
+            self.tempo.downbeat(t0)
+            self._clock_run = True
+            la.clock_cmd = ("start", t0)
+            self._link_transport(True)
+            self.lfo.trigger(t0)
+        self._loop_clock(la)
+        la.loop.play()
+
+    def _loop_clock(self, la):
+        """The clock as it is now into the engine, ahead of the poll that
+        does it every 20 ms: a start that follows must find it there."""
+        la.metro.beat_s = self.tempo.beat_ms / 1000.0
+        la.metro.anchor = self.tempo.anchor
+
+    def _loop_resume(self, la):
+        """The clock starts (Shift+N): the loop with it, if one waits."""
+        fit = self._loop_fit
+        if self._loop_key is not None and fit is not None and fit[0] == self._loop_key:
+            self._loop_clock(la)
+            la.loop.play()
+
+    def _loop_reset(self):
+        """The stream went: the engine has no loop any more."""
+        self._loop_key, self._loop_job, self._loop_fit, self._loop_info = None, None, None, None
+        self._loop_state = None
+        self._loop_results.clear()
+        self._loop_pic_release()
+        for tree in (self.samples_tree, self.videos_tree):
+            tree.set_loop(None, None)
+        for _s, _p, status in self.loop_ui.values():
+            status.setText("")
+
+    def _poll_loop(self):
+        """20 ms, with the perform poll: the loader's results into the
+        engine, the lists' loop signs, and the loop fitted again when the
+        clock's tempo or the fit's menus moved."""
+        la = self.through
+        la = la if la is not None and la.running else None
+        while self._loop_results:
+            res = self._loop_results.popleft()
+            job = res[1]
+            if res[0] == "ok":                         # read once, kept for the next tempo
+                self._loop_sources[(job[0], job[4])] = res[2]
+                while len(self._loop_sources) > 6:
+                    self._loop_sources.pop(next(iter(self._loop_sources)))
+                tree = self.videos_tree if job[0] in self.videos_tree._items else self.samples_tree
+                tree.set_tempo(job[0], res[2].bpm, res[2].source)
+            if job != self._loop_job:                  # asked for something else since
+                continue
+            self._loop_job = None
+            path, bpm, stretch, speed, sr, replace, _keep = job
+            if res[0] == "error" or la is None or int(la.sr) != sr:
+                if res[0] == "error":
+                    self.log.appendPlainText(f"loop: {Path(path).name}: {res[2]}")
+                if not replace:
+                    self._loop_key, self._loop_fit, self._loop_info = None, None, None
+                continue
+            _ok, _job, src, k, beats, y, hits = res
+            la.loop.load({"loop": y}, float(beats), path, [int(h) for h in hits], replace=replace)
+            self._loop_fit, self._loop_info = job, (src, k, beats)
+            if not replace:
+                if self._loop_video:
+                    self._loop_pic = Path(path)
+                    self._loop_pic_t = 0.0
+                self._loop_play()
+                bars = beats / 4.0
+                self.log.appendPlainText(
+                    f"loop: {Path(path).name}, {src.bpm:.1f} bpm (from its {src.source})"
+                    + (f" read as {src.bpm * 2.0 ** k:.1f}" if k else "")
+                    + f", at {bpm:g}: {bars:g} bar{'s' if bars != 1 else ''}, {stretch}")
+        st = la.loop.state() if la is not None else None
+        st = st if isinstance(st, dict) else None
+        self._loop_state = st
+        key = self._loop_key
+        if key is None or la is None:
+            state = None
+        elif self._loop_job is not None and not self._loop_job[5]:
+            state = "wait"                             # being read and fitted
+        elif st is not None and st.get("key") == key and st.get("sounding"):
+            state = "on"
+        elif st is not None and (st.get("next") == key or (st.get("key") == key and st.get("want"))):
+            state = "wait"                             # in the engine, waiting for its bar
+        else:
+            state = "armed"                            # stopped with the clock: it comes back with it
+        tree, other = (self.videos_tree, self.samples_tree) if self._loop_video \
+            else (self.samples_tree, self.videos_tree)
+        tree.set_loop(key if state else None, state)
+        other.set_loop(None, None)
+        self._loop_status(state, st)
+        fit = self._loop_fit
+        if key is None or la is None or fit is None or fit[0] != key or self._loop_job is not None:
+            self._loop_tempo_t = 0.0
+            return
+        stretch, speed, _st = self.loop_ui["videos" if self._loop_video else "samples"]
+        now = time.monotonic()
+        if (fit[2], fit[3]) != (stretch.currentText(), speed.currentText()):
+            self._loop_ask(replace=True)               # another fit, another reading: at once
+        elif abs(self.tempo.bpm / fit[1] - 1.0) > self.LOOP_OFF:
+            # the clock moved: the engine follows at once (the read speeds up
+            # or slows down), the loop is fitted to the new tempo once that
+            # has held still a moment
+            if self._loop_tempo_t == 0.0 or abs(self.tempo.bpm - self._loop_tempo_bpm) > 0.05:
+                self._loop_tempo_t, self._loop_tempo_bpm = now, self.tempo.bpm
+            elif now - self._loop_tempo_t > self.LOOP_SETTLE:
+                self._loop_tempo_t = 0.0
+                self._loop_ask(replace=True)
+        else:
+            self._loop_tempo_t = 0.0
+
+    def _loop_status(self, state, st):
+        """The loop row's line under the list the loop is from."""
+        text = ""
+        info, fit = self._loop_info, self._loop_fit
+        if state == "wait" and (info is None or fit is None or fit[0] != self._loop_key):
+            text = f"{Path(self._loop_key).name}: reading..."
+        elif state and info is not None and fit is not None:
+            src, k, beats = info
+            bars = beats / 4.0
+            what = {"on": "playing", "wait": "on the next bar", "armed": "waits for the clock"}[state]
+            read = f" (as {src.bpm * 2.0 ** k:.0f})" if k else ""
+            text = (f"{src.bpm:.1f}{read} \u2192 {fit[1]:g} bpm \u00b7 {bars:g} "
+                    f"bar{'s' if bars != 1 else ''} \u00b7 {what}")
+            if state == "on" and st is not None and st.get("master") == "sec":
+                text += " \u00b7 on the section"
+        mine = "videos" if self._loop_video else "samples"
+        for kind, (_s, _p, status) in self.loop_ui.items():
+            want = text if kind == mine else ""
+            if status.text() != want:
+                status.setText(want)
+
+    def _loop_pic_release(self):
+        """The picture is no longer the loop's: the clips switch and jump
+        again as they do."""
+        self._loop_pic = None
+        self.backdrop.pinned = None
+        src = getattr(self.backdrop, "source", None)
+        if src is not None:
+            src.catch_up = True
+
+    def _loop_picture(self):
+        """A video looped: its picture on the place its sound is at. The
+        clip is put on (and kept on: no switch, no jump), run at the speed
+        its sound was fitted by, and sought back when it has drifted.
+        Returns that speed, or None with nothing to hold (no video loop
+        sounding, the picture a camera)."""
+        path, st, info = self._loop_pic, self._loop_state, self._loop_info
+        src = getattr(self.backdrop, "source", None)
+        la = self.through
+        if path is None or st is None or info is None or src is None or la is None \
+                or st.get("key") != str(path) or not st.get("sounding") or not st.get("beats") \
+                or not st.get("bps") or self.backdrop.live_source() is not None:
+            if self.backdrop.pinned is not None:
+                self.backdrop.pinned = None
+                if src is not None:
+                    src.catch_up = True
+            return None
+        if self.backdrop.current != path:
+            if self.backdrop.set_video(path) is None:
+                return None
+            self._loop_pic_t = 0.0
+        self.backdrop.pinned = path
+        src.catch_up = False                           # slower on purpose: nothing to catch up
+        now = time.monotonic()
+        beats, bps = float(st["beats"]), float(st["bps"])
+        # the place heard now: the last block's, on by the time since, back
+        # by what is written and not yet heard
+        b = (st["beat"] + (now - st["t"] - la.out_latency_ms / 1000.0) * bps) % beats
+        seconds = info[0].seconds                      # the file's own length, as looped
+        want = b / beats * seconds
+        if now - self._loop_pic_t > 0.25 and src.duration:
+            d = abs(src.position() - want % src.duration)
+            if min(d, src.duration - d) > 0.12:
+                src.seek(want)
+                self._loop_pic_t = now
+        return seconds * bps / beats
+
+    def _video_state(self):
+        """The backdrop's state for the frame being drawn (_video_look),
+        and over it a looped video's own speed: its picture stays with its
+        sound unless an effect runs it backwards or a song's timeline has
+        the clip."""
+        st = self._video_look()
+        if self._loop_pic is not None:
+            speed = self._loop_picture()
+            if speed is not None and not (st and (st.get("reverse") or "speed" in st)):
+                st = dict(st) if st else {}
+                st["speed"] = speed
+        return st
+
     def _build_prep_row(self):
         """Under the Samples tree: the sample prep tool (gacha_prep.py),
         which cuts a recording of single notes into a note-named set."""
@@ -9342,9 +10138,18 @@ All three sit next to the program.</li>
                        "every note found, cropped, pitched, brought to one loudness "
                        "and written as a new set here, G2 as G2 in the filename")
         btn.clicked.connect(self._open_prep)
+        add = QPushButton("Add folder\u2026")
+        add.setObjectName("small")
+        add.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        add.setToolTip("List a folder from anywhere on the disk here, its files left where "
+                       "they are (a library of drum loops need not be copied into samples/): "
+                       "a node marked with an arrow, its files unticked until you tick "
+                       "them; right-click the node to take it off the list again")
+        add.clicked.connect(self._add_samples_folder)
         row = QHBoxLayout()
         row.setContentsMargins(0, 4, 0, 0)
         row.addWidget(btn)
+        row.addWidget(add)
         row.addStretch(1)
         return row
 
@@ -9419,8 +10224,626 @@ All three sit next to the program.</li>
             self.log.appendPlainText("✗ fetch failed, see the lines above")
         self._on_videos_changed()
 
+    def _build_split_row(self):
+        """Under the fetch row: a long video (a film, a tape) cut into
+        parts of so many seconds, as the set folder videos/<name>/, so the
+        ticks choose which stretches of it a show may use (gacha_split.py,
+        ffmpeg on a worker thread)."""
+        self.split_worker = None
+        self.split_secs = QSpinBox()
+        self.split_secs.setRange(5, 3600)
+        self.split_secs.setValue(int(self.settings.value("videos/split_secs", SPLIT_SECONDS)))
+        self.split_secs.setSuffix(" s")
+        self.split_secs.setToolTip("Length of one part, in seconds")
+        self.split_seek = QCheckBox("seek fast")
+        self.split_seek.setChecked(self.settings.value("videos/split_seek", False, type=bool))
+        self.split_seek.setToolTip(
+            "Ticked, the parts are re-encoded as 1080p 30 fps MJPEG (.mov), the "
+            "spec gacha_transcode.py writes: a seek lands in 15 ms on the downbeat "
+            "and the cuts are exact, but it takes minutes and the parts weigh "
+            "about 100 MB a minute. Unticked, the picture and the sound are copied "
+            "as they are: a 2 GB film is in parts in under a minute, the cuts land on "
+            "the keyframes so a part runs a few seconds long, and seeks stay as "
+            "slow as in the original.")
+        self.split_btn = QPushButton("Split")
+        self.split_btn.setObjectName("small")
+        self.split_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.split_btn.setToolTip(
+            "Cut the video selected above into parts of this length, written as the "
+            "set folder videos/<name>/ (<name>_001, _002, ...), one line each here, so "
+            "the ticks choose which stretches of a long film a show may use. The film "
+            "itself stays where it is: untick it once the parts are in. Splitting the "
+            "same video again replaces its earlier parts. Progress in the Help tab's log")
+        self.split_btn.clicked.connect(self._split_video)
+        row = QHBoxLayout()
+        row.setContentsMargins(0, 4, 0, 0)
+        row.setSpacing(6)
+        row.addWidget(QLabel("parts of"))
+        row.addWidget(self.split_secs)
+        row.addWidget(self.split_seek)
+        row.addStretch(1)
+        row.addWidget(self.split_btn)
+        return row
+
+    def _split_video(self):
+        if self.split_worker is not None and self.split_worker.isRunning():
+            return
+        item = self.videos_tree.currentItem()
+        path = item.data(0, Qt.UserRole) if item is not None else ""
+        if not path:
+            self.videos_status.setText("select a video in the list first")
+            return
+        secs, seek = self.split_secs.value(), self.split_seek.isChecked()
+        self.settings.setValue("videos/split_secs", secs)
+        self.settings.setValue("videos/split_seek", seek)
+        self.split_btn.setEnabled(False)
+        self.split_btn.setText("Splitting…")
+        self.videos_status.setText("splitting…")
+        self.split_worker = SplitWorker(path, secs, seek)
+        self.split_worker.line.connect(self.log.appendPlainText)
+        self.split_worker.progress.connect(
+            lambda pct: self.videos_status.setText(f"splitting {pct:.0f} %"))
+        self.split_worker.done.connect(self._split_done)
+        self.split_worker.start()
+
+    def _split_done(self, ok, folder):
+        self.split_btn.setEnabled(True)
+        self.split_btn.setText("Split")
+        if ok:
+            self.videos_tree.refresh()
+            self.log.appendPlainText(f"✔ in the Videos tab as {Path(folder).name}/: "
+                                     "tick the parts to use, untick the whole film")
+        else:
+            self.log.appendPlainText("✗ split failed, see the lines above")
+        self._on_videos_changed()
+
+    # ---------- the radio (gacha_radio) ----------
+    RADIO_LIMIT = 300           # stations a search brings back at the most
+    RADIO_TAGS = 500            # genres in the menu, the most used first
+    RADIO_LIT = QColor(255, 130, 60)    # the station on, in the list: the loop sign's colour
+
+    def _build_radio(self):
+        """The Radio tab of the lists pane: the stations of radio-browser.info
+        by name, genre (the directory's tags) and country, the starred ones,
+        and the one playing into the live input's place (gacha_radio).
+        Nothing here touches the network before the tab is first opened or
+        the radio asked for."""
+        sv = self.settings.value
+        try:
+            favs = json.loads(sv("radio/favs", "[]") or "[]")
+        except ValueError:
+            favs = []
+        self._radio_favs = [s for s in favs if isinstance(s, dict) and s.get("url")]
+        self._radio_rows = []                       # the list's stations, row by row
+        self.radio_name = QLineEdit(str(sv("radio/name", "")))
+        self.radio_name.setPlaceholderText("name")
+        self.radio_name.setClearButtonEnabled(True)
+        self.radio_name.setToolTip("Stations whose name holds this (any part, case blind); "
+                                   "empty, any name. Enter searches.")
+        self.radio_name.returnPressed.connect(self.radio_search)
+        self.radio_tag = QComboBox()
+        self.radio_tag.setEditable(True)
+        self.radio_tag.setInsertPolicy(QComboBox.NoInsert)
+        self.radio_tag.lineEdit().setPlaceholderText("genre")
+        self.radio_tag.lineEdit().setClearButtonEnabled(True)
+        comp = QCompleter(self.radio_tag.model(), self.radio_tag)
+        comp.setCompletionMode(QCompleter.PopupCompletion)
+        comp.setFilterMode(Qt.MatchContains)
+        comp.setCaseSensitivity(Qt.CaseInsensitive)
+        self.radio_tag.setCompleter(comp)
+        pop = comp.popup()                 # a window of its own, above a fullscreen picture
+        pop.setWindowFlags(pop.windowFlags() | Qt.WindowStaysOnTopHint)
+        self.radio_tag.setCurrentIndex(-1)
+        self.radio_tag.setEditText(str(sv("radio/tag", "")))
+        self.radio_tag.setToolTip(
+            "The genre: a tag of the directory, the stations' own words (techno, dub, "
+            "jazz, news, 80s...). The menu holds the most used; type to narrow it, or "
+            "type any word: a station is in when one of its tags holds it (tech finds "
+            "techno and tech house). Several, with commas: every one of them, whole "
+            "(dub, reggae). Empty, any genre. Enter searches.")
+        self.radio_tag.lineEdit().returnPressed.connect(self.radio_search)
+        self.radio_tag.activated.connect(lambda _i: self.radio_search())
+        self.radio_country = QComboBox()
+        self.radio_country.addItem("any country", "")
+        cc = str(sv("radio/country", ""))
+        if cc:                                      # its name comes with the list
+            self.radio_country.addItem(cc, cc)
+            self.radio_country.setCurrentIndex(1)
+        self.radio_country.setToolTip("The country the station is from; any country at the "
+                                      "top of the list.")
+        searchable(self.radio_country)
+        self.radio_country.currentIndexChanged.connect(lambda _i: self.radio_search())
+        self.radio_order = QComboBox()
+        self.radio_order.addItems(list(gacha_radio.ORDERS))
+        order = str(sv("radio/order", "popular"))
+        self.radio_order.setCurrentText(order if order in gacha_radio.ORDERS else "popular")
+        self.radio_order.setToolTip(
+            "The order of what is found: popular (the most listened to through the "
+            "directory), trending (gaining listeners), votes, bitrate (the best sound "
+            "first), name, random (another draw at every search: a way to land somewhere "
+            "unknown).")
+        self.radio_order.activated.connect(lambda _i: self.radio_search())
+        for combo in (self.radio_tag, self.radio_country, self.radio_order):
+            combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+            combo.setMinimumContentsLength(7)
+        self.radio_favs_btn = QPushButton("★")
+        self.radio_favs_btn.setObjectName("small")
+        self.radio_favs_btn.setCheckable(True)
+        self.radio_favs_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.radio_favs_btn.setToolTip(
+            "Lit: the list is your starred stations, the set you prepared, in the order "
+            "you starred them (no network needed to show them). Out: what the search "
+            "found. A click on a row's star adds or removes it.")
+        self.radio_favs_btn.toggled.connect(self._radio_view)
+        search = QPushButton("Search")
+        search.setObjectName("small")
+        search.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        search.setToolTip("Ask radio-browser.info for the stations matching the name, the "
+                          "genre and the country above (each one optional), the ones its own "
+                          "checks found playing")
+        search.clicked.connect(lambda _=False: self.radio_search(force=True))
+        tree = self.radio_list = RadioList()
+        tree.setColumnCount(5)
+        tree.setHeaderLabels(["", "station", "", "kbps", "genres"])
+        tree.setRootIsDecorated(False)
+        tree.setUniformRowHeights(True)
+        hdr = tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(20)
+        for col, mode, w in ((0, QHeaderView.Fixed, 28), (1, QHeaderView.Stretch, 0),
+                             (2, QHeaderView.Fixed, 34), (3, QHeaderView.Fixed, 46),
+                             (4, QHeaderView.Stretch, 0)):
+            hdr.setSectionResizeMode(col, mode)
+            if w:
+                hdr.resizeSection(col, w)
+        tree.setToolTip("Double-click a station to tune it in: it plays into the live "
+                        "input's place, through the live rack, on the A side of the A/B "
+                        "pedal, and R records takes from it. A double-click on another "
+                        "one changes station; the star before a name keeps it.")
+        tree.itemDoubleClicked.connect(self._radio_double)
+        tree.itemClicked.connect(self._radio_clicked)
+        self.radio_found = QLabel("")
+        self.radio_found.setProperty("role", "sub")
+        self.radio_found.setMinimumWidth(1)
+        self.radio_btn = QPushButton("▶ radio (O)")
+        self.radio_btn.setObjectName("small")
+        self.radio_btn.setCheckable(True)
+        self.radio_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        self.radio_btn.setToolTip(
+            "The radio on or off (key O, a MIDI button in the Controls tab). On: the "
+            "row selected here, or with none the station last tuned in. It is the tape "
+            "of the show: it plays through the live rack (Audio FX tab, the live "
+            "column: its effects and its volume), it is the A side of the A/B pedal "
+            "against the section on B, R records takes from it with their pre-roll, "
+            "and the audio analysis reads its tempo and root. With the hardware live "
+            "input on as well, the two are summed. Tuned in with nothing playing, the "
+            "pedal goes to A so it is heard; with a section on, the pedal is left "
+            "where it is, yours to bring the radio in.")
+        self.radio_btn.clicked.connect(lambda _=False: self.radio_toggle())
+        self.radio_vol = QSlider(Qt.Horizontal)
+        self.radio_vol.setRange(0, 100)
+        self.radio_vol.setValue(int(sv("radio/vol", 80)))
+        self.radio_vol.setMinimumWidth(60)
+        self.radio_vol.setMaximumWidth(160)
+        self.radio_vol.setToolTip(
+            "Level of the radio before the live rack, unity at the top, a gentle taper "
+            "like the racks' volumes. Stations are mastered hot, well above a tape or "
+            "the sample sets: 80 by default. A MIDI knob in the Controls tab; remembered.")
+        self.radio_vol.valueChanged.connect(self._radio_vol_changed)
+        self.radio_status = QLabel("off")
+        self.radio_status.setProperty("role", "sub")
+        self.radio_status.setMinimumWidth(1)
+        row1 = QHBoxLayout()
+        row1.setContentsMargins(0, 4, 0, 0)
+        row1.setSpacing(6)
+        row1.addWidget(self.radio_name, stretch=1)
+        row1.addWidget(self.radio_tag, stretch=1)
+        row2 = QHBoxLayout()
+        row2.setContentsMargins(0, 0, 0, 4)
+        row2.setSpacing(6)
+        row2.addWidget(self.radio_country, stretch=1)
+        row2.addWidget(self.radio_order)
+        row2.addWidget(self.radio_favs_btn)
+        row2.addWidget(search)
+        row3 = QHBoxLayout()
+        row3.setContentsMargins(0, 4, 0, 0)
+        row3.setSpacing(6)
+        row3.addWidget(self.radio_btn)
+        lvl = QLabel("level")
+        lvl.setProperty("role", "sub")
+        row3.addWidget(lvl)
+        row3.addWidget(self.radio_vol, stretch=2)
+        row3.addStretch(1)
+        box = QVBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        box.addLayout(row1)
+        box.addLayout(row2)
+        box.addWidget(tree, stretch=1)
+        box.addWidget(self.radio_found)
+        box.addLayout(row3)
+        box.addWidget(self.radio_status)             # a line of its own: the pane is narrow
+        self.radio_page = QWidget()
+        self.radio_page.setLayout(box)
+        return self.radio_page
+
+    def _lists_tab_changed(self, i):
+        if self.lists_tabs.widget(i) is self.radio_page:
+            self._radio_open()
+
+    def _radio_open(self):
+        """The Radio tab shown: the first time, the genres and the countries
+        are asked for and the list filled, with the starred stations or,
+        with none, the search as it was last left."""
+        if self._radio_lists:
+            return
+        self._radio_lists = True
+        self._radio_ask("lists")
+        if self._radio_favs:
+            self.radio_favs_btn.setChecked(True)
+        else:
+            self.radio_search(force=True)
+
+    def _radio_ask(self, what, n=0, key=None):
+        self._radio_pending += 1
+        threading.Thread(target=self._radio_work, args=(what, n, key), daemon=True,
+                         name="gacha-radio-api").start()
+        if not self._radio_timer.isActive():
+            self._radio_timer.start(250)
+
+    def _radio_work(self, what, n, key):
+        """A thread of the directory's: nothing of Qt here."""
+        try:
+            if what == "lists":
+                res = (self.radio_api.tags(self.RADIO_TAGS), self.radio_api.countries())
+            else:
+                name, tag, cc, order = key
+                res = self.radio_api.search(name, tag, cc, order, limit=self.RADIO_LIMIT)
+            self._radio_results.append((what, n, res))
+        except Exception as e:                       # noqa: BLE001 - said in the tab and the log
+            self._radio_results.append(("error", n, (what, str(e) or type(e).__name__)))
+
+    def radio_search(self, force=False):
+        """The stations by the tab's filters, asked of the directory on a
+        thread; the list shows them when they come (_poll_radio)."""
+        key = (self.radio_name.text().strip(), self.radio_tag.currentText().strip(),
+               self.radio_country.currentData() or "", self.radio_order.currentText())
+        now = time.monotonic()
+        if not force and key == self._radio_asked[0] and now - self._radio_asked[1] < 1.0:
+            return                                   # Enter and the menu both said it
+        self._radio_asked = (key, now)
+        for k, v in zip(("name", "tag", "country", "order"), key):
+            self.settings.setValue(f"radio/{k}", v)
+        if self.radio_favs_btn.isChecked():          # the search's own view
+            self.radio_favs_btn.blockSignals(True)
+            self.radio_favs_btn.setChecked(False)
+            self.radio_favs_btn.blockSignals(False)
+            self._radio_fill(self._radio_found)
+        self._radio_query += 1
+        self.radio_found.setText("searching...")
+        self._radio_ask("stations", self._radio_query, key)
+
+    def _radio_menus(self, tags, countries):
+        """The genres and the countries, as the directory has them, into
+        the two menus; what was typed or chosen stays."""
+        text = self.radio_tag.currentText()
+        self.radio_tag.blockSignals(True)
+        self.radio_tag.clear()
+        for name, count in tags:
+            self.radio_tag.addItem(name)
+            self.radio_tag.setItemData(self.radio_tag.count() - 1,
+                                       f"{count} stations", Qt.ToolTipRole)
+        self.radio_tag.setCurrentIndex(-1)
+        self.radio_tag.setEditText(text)
+        self.radio_tag.blockSignals(False)
+        cc = self.radio_country.currentData() or ""
+        self.radio_country.blockSignals(True)
+        self.radio_country.clear()
+        self.radio_country.addItem("any country", "")
+        for name, code, count in countries:
+            name = name[4:] if name.startswith("The ") else name
+            self.radio_country.addItem(f"{name} ({code})", code)
+            self.radio_country.setItemData(self.radio_country.count() - 1,
+                                           f"{count} stations", Qt.ToolTipRole)
+        self.radio_country.setCurrentIndex(max(0, self.radio_country.findData(cc)))
+        self.radio_country.blockSignals(False)
+
+    def _radio_view(self, favs):
+        """The star button: the list is the starred stations, or what the
+        search found (asked now, when nothing was yet)."""
+        if favs:
+            self._radio_fill(self._radio_favs)
+            n = len(self._radio_favs)
+            self.radio_found.setText(f"{n} starred" if n else
+                                     "none starred yet: click the star before a station's name")
+        elif self._radio_asked[0] is None:
+            self.radio_search(force=True)
+        else:
+            self._radio_fill(self._radio_found)
+            self.radio_found.setText(self._radio_count(self._radio_found))
+
+    def _radio_count(self, stations):
+        n = len(stations)
+        if not n:
+            return "no station matches"
+        return f"{n} station{'s' if n > 1 else ''}" + (", the first found: narrow the search "
+                                                       "for the rest" if n >= self.RADIO_LIMIT else "")
+
+    def _radio_fill(self, stations):
+        """The list's rows: these stations, in this order."""
+        tree = self.radio_list
+        tree.clear()
+        self._radio_rows = list(stations)
+        starred = {s["url"] for s in self._radio_favs}
+        items = []
+        for st in self._radio_rows:
+            kbps = st.get("kbps") or 0
+            it = QTreeWidgetItem(["★" if st["url"] in starred else "☆", st["name"],
+                                  st.get("cc", ""), str(kbps) if kbps else "",
+                                  st.get("tags", "")])
+            it.setTextAlignment(0, Qt.AlignCenter)
+            it.setTextAlignment(3, Qt.AlignRight | Qt.AlignVCenter)
+            tip = "\n".join(x for x in (
+                st["name"], st.get("country", ""),
+                " ".join(x for x in (st.get("codec", ""), f"{kbps} kbps" if kbps else "",
+                                     "HLS" if st.get("hls") else "") if x),
+                st.get("tags", ""), st["url"]) if x)
+            it.setToolTip(0, "Starred stations are the list the star button shows: a click "
+                             "adds this one or takes it off")
+            for col in range(1, 5):
+                it.setToolTip(col, tip)
+            items.append(it)
+        tree.addTopLevelItems(items)
+        self._radio_mark()
+
+    def _radio_mark(self):
+        """The row of the station on, lit."""
+        on = self._radio_station["url"] if self._radio_station is not None else None
+        for i, st in enumerate(self._radio_rows):
+            it = self.radio_list.topLevelItem(i)
+            if it is None:
+                break
+            lit = st["url"] == on
+            if bool(it.data(1, Qt.UserRole)) != lit:
+                it.setData(1, Qt.UserRole, lit)
+                it.setForeground(1, QBrush(self.RADIO_LIT) if lit else QBrush())
+                f = it.font(1)
+                f.setBold(lit)
+                it.setFont(1, f)
+
+    def _radio_row(self, item):
+        i = self.radio_list.indexOfTopLevelItem(item) if item is not None else -1
+        return self._radio_rows[i] if 0 <= i < len(self._radio_rows) else None
+
+    def _radio_double(self, item, col):
+        st = self._radio_row(item)
+        if st is not None and col != 0:              # (the star takes its own clicks)
+            self.radio_play(st)
+
+    def _radio_clicked(self, item, col):
+        """A click on a row's star: starred, or not any more."""
+        st = self._radio_row(item)
+        if st is None or col != 0:
+            return
+        if any(s["url"] == st["url"] for s in self._radio_favs):
+            self._radio_favs = [s for s in self._radio_favs if s["url"] != st["url"]]
+            item.setText(0, "☆")
+        else:
+            self._radio_favs.append(dict(st))
+            item.setText(0, "★")
+        self.settings.setValue("radio/favs", json.dumps(self._radio_favs))
+        if self.radio_favs_btn.isChecked():
+            self.radio_found.setText(f"{len(self._radio_favs)} starred (a station taken off "
+                                     "stays in view until the list is shown again)")
+
+    def _radio_vol_changed(self, v):
+        self.settings.setValue("radio/vol", int(v))
+        la = self.through
+        if la is not None and la.running:
+            la.radio.gain = (v / 100.0) ** 2
+
+    def _radio_send(self, la):
+        """The station handed to the engine of this stream."""
+        st = self._radio_station
+        la.radio.gain = (self.radio_vol.value() / 100.0) ** 2
+        la.radio.play(st["url"], st["name"], E.ffmpeg_exe(), gacha_radio.USER_AGENT)
+        self._radio_sent = (la, st["url"], time.monotonic())
+
+    def _radio_last(self):
+        try:
+            st = json.loads(self.settings.value("radio/last", "") or "null")
+        except ValueError:
+            st = None
+        return st if isinstance(st, dict) and st.get("url") and st.get("name") else None
+
+    def radio_play(self, st):
+        """Tune this station in (in place of the one on): into the live
+        input's place of the audio stream. With nothing playing the pedal
+        goes to A, where the radio is; with a section on it stays."""
+        la = self.through
+        if la is None or not la.running:
+            self.log.appendPlainText("radio: the audio output is not open (Settings tab)")
+            self._radio_faces()
+            return
+        self._radio_station = dict(st)
+        self._radio_titled = None
+        self.settings.setValue("radio/last", json.dumps(self._radio_station))
+        self._radio_send(la)
+        threading.Thread(target=self.radio_api.click, args=(st.get("uuid", ""),), daemon=True,
+                         name="gacha-radio-api").start()   # the directory counts its listeners
+        what = ", ".join(x for x in (st.get("cc", ""), st.get("codec", ""),
+                                     f"{st['kbps']} kbps" if st.get("kbps") else "") if x)
+        line = f"radio: {st['name']}" + (f" ({what})" if what else "")
+        pl = la.player
+        if self.perf_ab.value() >= 100:
+            if pl.playing or pl.pending is not None:
+                line += "  ·  on A, and the pedal is on B: bring it in with [ or the pedal"
+            else:
+                self.perf_ab.setValue(0)             # nothing on B to lose: heard at once
+                self._radio_moved_ab = True
+                line += "  ·  A/B to A"
+        self.log.appendPlainText(line)
+        self.radio_status.setText(f"{st['name']}: connecting...")
+        self._live_follow_input()
+        self._radio_faces()
+        if not self._radio_timer.isActive():
+            self._radio_timer.start(250)
+
+    def radio_stop(self, note="off"):
+        """The radio off (a short fade in the engine). The pedal goes back
+        to B when tuning in moved it and nothing plays that would jump."""
+        if self._radio_station is None:
+            return
+        self._radio_station, self._radio_sent = None, None
+        la = self.through
+        if la is not None and la.running:
+            la.radio.stop()
+            pl = la.player
+            if self._radio_moved_ab and not la.in_name and self.perf_ab.value() == 0 \
+                    and not pl.playing and pl.pending is None \
+                    and self.backdrop.live_source() is None:
+                self.perf_ab.setValue(100)           # A is empty again: full B, as without a tape
+        self._radio_moved_ab = False
+        self.radio_status.setText(note)
+        if note == "off":
+            self.log.appendPlainText("radio: off")
+        self._live_follow_input()
+        self._radio_faces()
+
+    def radio_toggle(self):
+        """O / the button / a MIDI button: the radio off, or on with the row
+        selected in the Radio tab when it is in view, else the station last
+        tuned in."""
+        if self._radio_station is not None:
+            self.radio_stop()
+            return
+        st = self._radio_row(self.radio_list.currentItem()) if self.radio_list.isVisible() \
+            else None
+        st = st or self._radio_last()
+        if st is None:
+            self.log.appendPlainText("radio: no station yet: double-click one in the Radio tab")
+            self._radio_faces()
+            return
+        self.radio_play(st)
+
+    def radio_step(self, delta):
+        """The next (or the previous) station of the Radio tab's list tuned
+        in instead; the starred ones when the tab was never opened."""
+        if not self._radio_rows and self._radio_favs:
+            self.radio_favs_btn.setChecked(True)
+        rows = self._radio_rows
+        if not rows:
+            self.log.appendPlainText("radio: the Radio tab's list is empty: search, or star "
+                                     "some stations")
+            return
+        on = self._radio_station["url"] if self._radio_station is not None else None
+        i = next((k for k, s in enumerate(rows) if s["url"] == on), None)
+        if i is None:
+            i = self.radio_list.indexOfTopLevelItem(self.radio_list.currentItem())
+            i = i - delta if i >= 0 else (-1 if delta > 0 else 0)    # the selected row first
+        i = (i + delta) % len(rows)
+        item = self.radio_list.topLevelItem(i)
+        self.radio_list.setCurrentItem(item)
+        self.radio_list.scrollToItem(item)
+        self.radio_play(rows[i])
+
+    def _radio_faces(self):
+        on = self._radio_station is not None
+        self.radio_btn.setChecked(on)
+        self.radio_btn.setText("■ radio (O)" if on else "▶ radio (O)")
+        self._radio_mark()
+
+    def _poll_radio(self):
+        """Four times a second while the radio or a search is on: the
+        directory's answers into the tab, and the engine's word on the
+        station (its status line, an error, the station handed over again
+        when the stream was reopened)."""
+        while self._radio_results:
+            what, n, res = self._radio_results.popleft()
+            self._radio_pending -= 1
+            if what == "lists":
+                self._radio_menus(*res)
+            elif what == "stations":
+                if n != self._radio_query:           # asked for something else since
+                    continue
+                self._radio_found = res
+                if not self.radio_favs_btn.isChecked():
+                    self._radio_fill(res)
+                    self.radio_found.setText(self._radio_count(res))
+            else:
+                kind, text = res
+                if kind == "lists":
+                    self._radio_lists = False        # asked again the next time the tab opens
+                if kind == "lists" or n == self._radio_query:
+                    self.radio_found.setText(text)
+                    self.log.appendPlainText(f"radio: {text}")
+        want = self._radio_station
+        if want is None:
+            if self._radio_pending <= 0:
+                self._radio_timer.stop()
+            return
+        la = self.through
+        if la is None or not la.running:
+            self.radio_status.setText(f"{want['name']}: waiting for the audio output")
+            return
+        st = la.radio.state()
+        if not isinstance(st, dict) or st.get("url") != want["url"]:
+            sent = self._radio_sent                  # not there (yet): a stream reopened has
+            if sent is None or sent[0] is not la or sent[1] != want["url"] \
+                    or time.monotonic() - sent[2] > 3.0:     # no station, so it gets it again
+                self._radio_send(la)
+            return
+        status = st.get("status")
+        if status == "error":
+            why = st.get("error") or "no sound came"
+            self.log.appendPlainText(f"radio: {want['name']}: {why}")
+            self.radio_stop(note=f"✗ {want['name']}: {why}")
+            return
+        title = st.get("title") or ""
+        if title and title != self._radio_titled and title.lower() not in want["name"].lower():
+            self._radio_titled = title
+            self.log.appendPlainText(f"radio: on air as it was tuned in: {title}")
+        if status == "playing":
+            text = f"▶ {want['name']}  ·  {st.get('buffer_s', 0):.0f} s ahead"
+            if st.get("dropouts"):
+                text += f"  ·  ran dry {st['dropouts']}x"
+        else:
+            text = f"{want['name']}: {status}..."
+        self.radio_status.setText(text)
+
+    def _stream_input(self):
+        """What the audio stream carries as its live sound, named for the
+        status lines: the hardware input, the radio, both, or "" for none."""
+        la = self.through
+        if la is None:
+            return ""
+        parts = [self.through_in.currentText()] if la.in_name else []
+        if self._radio_station is not None:
+            parts.append("radio")
+        return " + ".join(parts)
+
+    def _live_follow_input(self, restart=False):
+        """The audio analysis listens to the stream's live sound when it has
+        one (the hardware input, the radio: fed from the stream's own
+        blocks), else to its own capture device. `restart`: the stream was
+        reopened, the analyzer starts over at its rate."""
+        if not self.live_on.isChecked():
+            return
+        name = self._stream_input()
+        if name:
+            if restart or not self.live.external:
+                self.live.start_external(name, self.through.sr)
+            else:
+                self.live.device_name = name
+        elif self.live.external:
+            err = self.live.start(self.live_device.currentData())
+            if err:
+                self.log.appendPlainText(f"live: {err}")
+
     def _show_video(self, path):
-        """Double-click in the Videos tab: loop that clip right now."""
+        """Double-click in the Videos tab: loop that clip right now (its
+        picture; a looped video's picture lets go for it)."""
+        self._loop_pic_release()
         self.backdrop.set_video(Path(path))
 
     # ---------- live input (VJ mode) ----------
@@ -9640,9 +11063,9 @@ All three sit next to the program.</li>
             self.player.stop()
             self._sections, self._sec_bounds, self._env = [], [], None
             self._outro = None
-            if self.through is not None and self.through.in_name:   # the stream owns the input
-                err = self.live.start_external(self.through_in.currentText(),
-                                               self.through.sr)
+            name = self._stream_input()
+            if name:                                 # the stream carries the live sound
+                err = self.live.start_external(name, self.through.sr)
             else:
                 err = self.live.start(self.live_device.currentData())
             if err:
@@ -9921,8 +11344,11 @@ All three sit next to the program.</li>
         own = lambda note: note.split(" ", 1)[0] in heads   # noqa: E731
         sec.salts, sec.force, sec.events, sec.kit_salts = salts, force, events, kit_salts
         sec.notes = [n for n in sec.notes if not own(n)] + [n for n in new.notes if own(n)]
+        starts = dict(getattr(sec, "onsets", None) or {})   # where the samples start (the decay)
         for name in SHUFFLE_STEMS[part]:
             sec.stems[name] = new.stems[name]
+            starts[name] = list((getattr(new, "onsets", None) or {}).get(name, ()))
+        sec.onsets = starts
         if "sub" in SHUFFLE_STEMS[part]:              # the sub rendered again: its key and notes
             sec.root, sec.mode = new.root, getattr(new, "mode", None)
             sec.sub_notes = dict(getattr(new, "sub_notes", {}))
@@ -9938,7 +11364,7 @@ All three sit next to the program.</li>
         if self._perf_playing is sec and pl is not None and pl.playing:
             pl.replace(out, events, style=getattr(sec, "drum_style", None),
                        root=getattr(sec, "root", None), mode=getattr(sec, "mode", None),
-                       sub=getattr(sec, "sub_notes", None))
+                       sub=getattr(sec, "sub_notes", None), onsets=sec.onsets)
             self._shuffle_landing.append(part)
             self.log.appendPlainText(f"randomize {part}: {what}; on the bar")
         else:
@@ -9992,7 +11418,8 @@ All three sit next to the program.</li>
         self._auto_mc_arm(sec)              # the box's moves for it, armed before it is queued
         pl.queue(stems, sec.events, sec.bpm, sec.bars, bar_t0, start_bar,
                  style=getattr(sec, "drum_style", None), root=getattr(sec, "root", None),
-                 mode=getattr(sec, "mode", None), sub=getattr(sec, "sub_notes", None))
+                 mode=getattr(sec, "mode", None), sub=getattr(sec, "sub_notes", None),
+                 onsets=getattr(sec, "onsets", None))   # where its samples start: the decay
         if self._shuffle_landing:                     # the queued section replaces everything
             self._shuffle_landing = []
             self._shuffle_faces()
@@ -10047,6 +11474,9 @@ All three sit next to the program.</li>
         self._perf_want = False                        # a render on its way stays quiet
         if la is not None:
             la.player.clear()
+            if la.running:
+                la.loop.stop()                         # the loop with it, on the same bar; it
+                                                       # stays, and comes back with the clock
         if self._shuffle_landing:                      # it is in the section, for the next start
             self._shuffle_landing = []
             self._shuffle_faces()
@@ -10071,10 +11501,13 @@ All three sit next to the program.</li>
         t0 = self._link_bar_t0()                       # the session's bar, or (alone) ours, now
         if t0 is None:
             t0 = time.monotonic()
+            if self._loop_fit is not None and not self._link_active():
+                t0 += self.LOOP_LEAD                   # a loop waits: its first hit whole
         self.tempo.downbeat(t0)
         self._clock_run = True
         la.clock_cmd = ("start", t0)
         self._link_transport(True)
+        self._loop_resume(la)                          # the loop that stopped with the clock
         cur = self._perf_current
         if cur is None or cur[2] != la.sr:
             self.log.appendPlainText(f"{source}: the clock starts, N for a section")
@@ -10091,8 +11524,16 @@ All three sit next to the program.</li>
         la = self.through
         if la is not None and la.running:
             la.clock_cmd = ("stop",)
+            la.loop.stop(now=True)                     # the loop with it; it stays for the start
         self._link_transport(False)
         self.log.appendPlainText(f"{source}: the clock stops")
+
+    @staticmethod
+    def _heard(la, t):
+        """When what the engine rendered at monotonic `t` is heard: the
+        clock's downbeat is a heard time (a section starts on it as heard,
+        the MIDI clock ticks on it, the loop sits on it)."""
+        return t + la.out_latency_ms / 1000.0
 
     def _clock_bar_t0(self):
         """The clock running: the monotonic time of its bar to land a
@@ -10269,7 +11710,8 @@ All three sit next to the program.</li>
 
     def _voices_reset(self):
         """Shift+F8: every stem and every voice in, no solo anywhere, the
-        voice racks clean (the stems' racks are the mix: left alone)."""
+        voice racks clean, each knob at its rest (the effects 0, the decay
+        1; the stems' racks are the mix: left alone)."""
         for stem in STEMS:
             self.perf_stem_solos[stem].setChecked(False)
             self.perf_stems[stem].setChecked(False)   # the M off: the stem in
@@ -10277,7 +11719,7 @@ All three sit next to the program.</li>
             self.perf_solos[v].setChecked(False)
             self.perf_voices[v].setChecked(False)     # the M off: the voice in
             for key, *_ in AUDIO_FX:
-                self.afx[(v, key)].setValue(0.0)
+                self.afx[(v, key)].setValue(AFX_REST[key])
             self.afx[(v, "vol")].setValue(1.0)
 
     # ---- auto song: the set played by itself over the style and the feel
@@ -10304,7 +11746,11 @@ All three sit next to the program.</li>
         set in the boxes now, so it renders ahead and lands on the bar
         (never an intro, an outro or a kind in AUTO_SONG["skip_kinds"]:
         overload); and the moves on the way: a stem out
-        for a beat to two bars, rarely the repeat held in one of three
+        for a beat to two bars, a stem's decay ridden for one to four bars
+        (closing, opening or held; inside the loop's pass, on whole bars)
+        or, in a pass without that, its decay random raised (held, rising
+        or falling),
+        rarely the repeat held in one of three
         shapes (auto_song_run), a freeze for an eighth, a burst, none of
         them over the change. `start_bar`: where the loop is now (the tick
         turned on mid-section); the timeline counts bars from the loop's
@@ -10354,6 +11800,20 @@ All three sit next to the program.</li>
                 L = random.choices(m_len, m_w)[0]
                 if first_ok <= b and b + L <= last_ok:
                     events.append((b, "mute", (random.choices(stems, s_w)[0], L)))
+        rides = []                                         # (bar, what, stem, bars, amount, shape)
+        for p in range(max(1, T // bars)):                 # a pass: a decay ride, else maybe a
+            for what, amount in (("decay", C["decay_depth"]), ("rand", C["rand_amount"])):   # random one
+                if random.random() >= C[f"{what}_pass"]:
+                    continue
+                L = random.choices(*zip(*C[f"{what}_bars"]))[0]
+                if L >= bars:                              # a ride is a part of the loop
+                    continue
+                b = float(p * bars + random.randrange(int(bars - L) + 1))   # ends inside its pass
+                if first_ok <= b - self.AUTO_DECAY_LEAD and b + L <= last_ok:
+                    rides.append((b, what, random.choices(*zip(*C[f"{what}_stems"]))[0], L,
+                                  round(random.uniform(*amount), 2),
+                                  random.choices(*zip(*C[f"{what}_shapes"]))[0]))
+                    break                                  # one ride a pass
         ladder = None
         run = auto_song_run()                              # the shape, if it is held at all
         total = sum(h for _d, h in run)
@@ -10374,14 +11834,22 @@ All three sit next to the program.</li>
                 end = e[0] + (e[2][1] if e[1] == "mute" else e[2][0] if e[1] == "freeze" else 0.0)
                 return e[1] == "ladder" or end <= ladder or e[0] >= ladder + total
             events = [e for e in events if clear(e)]
+            rides = [r for r in rides if r[0] + r[3] <= ladder or r[0] >= ladder + total]
+        for b, what, stem, L, amount, shape in rides:      # armed a beat ahead, taken out a beat after
+            events.append((b - self.AUTO_DECAY_LEAD, what, (stem, L, amount, shape, b)))
+            events.append((b + L + self.AUTO_DECAY_LEAD, what + "_end", (stem, b)))
         events.sort(key=lambda e: e[0])
         self._auto_song = {"T": T, "how": how, "kind": kind, "events": events, "loops": 0,
                            "last": None, "t": cur, "fired": False, "muted": {}, "ladder": None,
-                           "run": run, "freeze_until": None, "t0": time.monotonic()}
+                           "run": run, "freeze_until": None, "t0": time.monotonic(),
+                           "bars": bars}
         self.log.appendPlainText(
             f"auto song: {how}{' ' + kind if kind else ''} at bar {T}"
             + (f" ({', '.join(said)})" if said else "")
-            + (f"; {len(events)} move(s) on the way" if events else ""))
+            + (f"; {len(events) - len(rides)} move(s) on the way" if events else ""))
+
+    AUTO_DECAY_LEAD = 0.25         # bars: a decay ride is handed to the engine this long before
+                                   # its bar and taken out this long after its end
 
     def _auto_song_material(self):
         """Auto material: the material's tree (the samples, or the videos
@@ -10464,7 +11932,9 @@ All three sit next to the program.</li>
     def _auto_song_do(self, what, args, at):
         """One of the plan's moves, at its bar `at`: a stem out (never one
         you muted, one at a time), the repeat run (not while you hold the
-        repeat), a freeze (not while you hold it), a burst."""
+        repeat), a freeze (not while you hold it), a burst, a ride on a
+        stem's decay or its decay random handed to the engine (a beat ahead
+        of its bar) or taken out."""
         a = self._auto_song
         if what == "mute":
             stem, L = args
@@ -10494,12 +11964,50 @@ All three sit next to the program.</li>
         elif what == "burst":
             self.perform_burst()
             self.log.appendPlainText("auto song: a burst")
+        elif what in ("decay", "rand"):
+            # a ride: a move on the stem's decay knob, or on its decay random,
+            # run by the audio engine on the loop like auto fx's (the decay in
+            # force is the knob's times 1 - the move, the random the larger of
+            # the knob and the move), so the stem is whole again on the very
+            # bar line; the knob itself is never written
+            stem, L, amount, shape, b = args
+            cb = self.perf_stems.get(stem)
+            if cb is None or cb.isChecked():           # out (yours or ours): nothing to ride
+                return
+            dest = f"afx_{stem}_{'decay' if what == 'decay' else 'decayrnd'}"
+            self._auto_song_moves.append((dest, (b % a["bars"]) * 4.0, L * 4.0, amount,
+                                          {"close": "in", "rise": "in", "open": "out",
+                                           "fall": "out"}.get(shape, "hold")))
+            self._auto_fx_send()
+            span = f"{L:g} bar{'s' if L > 1 else ''}"
+            if what == "decay":
+                word = {"close": "closing over", "open": "cut short, opening over"}.get(
+                    shape, "cut short for")
+                self.log.appendPlainText(f"auto song: {stem} decay {word} {span}, down to "
+                                         f"{1.0 - amount:.2f} of its knob")
+            else:
+                word = {"rise": "rising over", "fall": "falling over"}.get(shape, "for")
+                self.log.appendPlainText(f"auto song: {stem} decay random {word} {span}, "
+                                         f"{round(100 * amount)} % of its samples cut short "
+                                         "at its height")
+        elif what in ("decay_end", "rand_end"):
+            stem, b = args
+            dest = f"afx_{stem}_{'decay' if what == 'decay_end' else 'decayrnd'}"
+            start = (b % a["bars"]) * 4.0
+            keep = [m for m in self._auto_song_moves if (m[0], m[1]) != (dest, start)]
+            if len(keep) != len(self._auto_song_moves):
+                self._auto_song_moves = keep
+                self._auto_fx_send()
 
     def _auto_song_release(self):
         """What auto song holds, let go: its mutes (yours stay), the repeat
-        run (the division back), the freeze; the plan dropped."""
+        run (the division back), the freeze, a decay ride in the engine; the
+        plan dropped."""
         a = self._auto_song
         self._auto_song = None
+        if self._auto_song_moves:
+            self._auto_song_moves = []
+            self._auto_fx_send()
         if a is None:
             return
         for stem in list(a["muted"]):
@@ -10570,9 +12078,10 @@ All three sit next to the program.</li>
     def _auto_fx_clear(self, group):
         """Everything auto fx set for `group`: its LFO slots switched off
         (the knob back to its centre), its moves dropped, then its racks'
-        effect knobs to 0 (the volumes stay; a knob one of your own LFOs
-        holds is left to it)."""
-        channels = self.AUTO_FX_GROUPS[group]
+        knobs to their rest, the effects 0 and the voices' decays 1 (the
+        volumes stay, and the stems' decays: AFX_OWN; a knob one of your
+        own LFOs holds is left to it)."""
+        channels, own = self.AUTO_FX_GROUPS[group], AFX_OWN[group]
         for i in [i for i, g in self._auto_fx_lfos.items() if g == group]:
             self.lfo_rows[i]["on"].setChecked(False)
             del self._auto_fx_lfos[i]
@@ -10584,8 +12093,8 @@ All three sit next to the program.</li>
             self._auto_fx_send()
         held = self._lfo_held()                       # yours: ours for this group are off now
         for (ch, key), sp in self.afx.items():
-            if ch in channels and key != "vol" and f"afx_{ch}_{key}" not in held:
-                sp.setValue(0.0)
+            if ch in channels and key not in own and f"afx_{ch}_{key}" not in held:
+                sp.setValue(AFX_REST[key])
 
     def _auto_fx_apply(self, styles, seed=None, only=None):
         """Auto fx: the racks of the ticked groups (the four stems, the
@@ -10624,11 +12133,13 @@ All three sit next to the program.</li>
             # clear): never set, never given an LFO of ours; the draws are made
             # all the same, so the section's seed alone decides them
             held = self._lfo_held()
+            own = AFX_OWN[name]
             p = A.plan(style, rng, t_fx, channels)
-            p = {(ch, key): v for (ch, key), v in p.items() if f"afx_{ch}_{key}" not in held}
+            p = {(ch, key): v for (ch, key), v in p.items()
+                 if key not in own and f"afx_{ch}_{key}" not in held}
             for (ch, key), sp in self.afx.items():
-                if ch in channels and key != "vol" and f"afx_{ch}_{key}" not in held:
-                    sp.setValue(p.get((ch, key), 0.0))
+                if ch in channels and key not in own and f"afx_{ch}_{key}" not in held:
+                    sp.setValue(p.get((ch, key), AFX_REST[key]))
             lfos = [l for l in A.plan_lfos(style, rng, t_lfo, channels) if l["dest"] not in held]
             placed = self._auto_fx_place_lfos(lfos, name)
             if len(lfos) > len(placed):
@@ -10671,22 +12182,26 @@ All three sit next to the program.</li>
 
     def _auto_fx_send(self):
         """The moves to the audio engine, which runs them per block on the
-        player's own loop position (LiveAudio.set_moves); none, it stops."""
+        player's own loop position (LiveAudio.set_moves): auto fx's, and
+        auto song's decay rides with them; none, it stops."""
         la = self.through
         if la is None:
             return
         g = self._auto_fx_gest
-        if g is None:
+        moves = (list(g.gestures) if g is not None else []) + list(self._auto_song_moves)
+        if not moves:
             la.set_moves(None)
         else:
-            la.set_moves(list(g.gestures), g.loop / 4.0)
+            la.set_moves(moves, g.loop / 4.0 if g is not None
+                         else float(getattr(self._perf_playing, "bars", 8) or 8))
 
     def _auto_fx_show(self):
         """The moves the engine runs, on the Audio FX grid: each cell a
         move is on shows its amount, lit (the knob's value untouched)."""
         la = self.through
         vals = {}
-        if la is not None and la.running and self._auto_fx_gest is not None:
+        if la is not None and la.running \
+                and (self._auto_fx_gest is not None or self._auto_song_moves):
             vals = la.move_values or {}
         cells = set()
         for dest, v in vals.items():
@@ -10703,6 +12218,7 @@ All three sit next to the program.</li>
         box's values back and the M:C tab's cells and retrig buttons their
         own again (the poll no longer refreshes them, so here, once)."""
         self._auto_fx_gest = None
+        self._auto_song_moves = []                   # auto song's decay rides with them
         self._auto_fx_send()
         if self._auto_mc_running:                    # (the engine stopped its retrigs)
             self._auto_mc_back(self._auto_mc_running)
@@ -11015,21 +12531,21 @@ All three sit next to the program.</li>
 
     def _frag_changed(self, *_a):
         """The Fragments rows into the engine, and remembered."""
-        f = FRAGMENTS
-        f["div"] = int(self.frag_div.currentText() or 16)
-        f["size"] = dict(FRAG_UNITS).get(self.frag_size.currentText(), 1 / 16)
-        f["rate"] = dict(FRAG_RATES).get(self.frag_rate.currentText(), 0.0)
-        f["motion"] = self.frag_motion.value() / 100.0
-        f["pitch"] = float(self.frag_pitch.value())
-        f["speed"] = self.frag_speed.value() / 100.0
-        f["repeats"] = int(self.frag_repeats.value())
-        f["shape"] = self.frag_shape.value() / 100.0
-        f["dir"] = self.frag_dir.currentText()
-        f["play"] = self.frag_play.currentText()
-        f["attack"] = self.frag_a.value() / 1000.0
-        f["decay"] = self.frag_d.value() / 1000.0
-        f["sustain"] = self.frag_s.value() / 100.0
-        f["release"] = self.frag_r.value() / 1000.0
+        f = {"div": int(self.frag_div.currentText() or 16),
+             "size": dict(FRAG_UNITS).get(self.frag_size.currentText(), 1 / 16),
+             "rate": dict(FRAG_RATES).get(self.frag_rate.currentText(), 0.0),
+             "motion": self.frag_motion.value() / 100.0,
+             "pitch": float(self.frag_pitch.value()),
+             "speed": self.frag_speed.value() / 100.0,
+             "repeats": int(self.frag_repeats.value()),
+             "shape": self.frag_shape.value() / 100.0,
+             "dir": self.frag_dir.currentText(),
+             "play": self.frag_play.currentText(),
+             "attack": self.frag_a.value() / 1000.0,
+             "decay": self.frag_d.value() / 1000.0,
+             "sustain": self.frag_s.value() / 100.0,
+             "release": self.frag_r.value() / 1000.0}
+        self._engine_set("frag_set", FRAGMENTS, f)
         st = self.settings.setValue
         st("perform/frag_div", f["div"])
         st("perform/frag_slice", self.frag_slice.currentText())
@@ -11044,11 +12560,12 @@ All three sit next to the program.</li>
 
     def _freeze_changed(self, *_a):
         """The Freeze row into the master freeze, and remembered."""
-        FREEZE["size_ms"] = float(self.freeze_size.value())
-        FREEZE["smear"] = self.freeze_smear.value() / 100.0
-        FREEZE["pitch"] = float(self.freeze_pitch.value())
-        FREEZE["attack"] = self.freeze_a.value() / 1000.0
-        FREEZE["release"] = self.freeze_r.value() / 1000.0
+        self._engine_set("freeze_set", FREEZE, {
+            "size_ms": float(self.freeze_size.value()),
+            "smear": self.freeze_smear.value() / 100.0,
+            "pitch": float(self.freeze_pitch.value()),
+            "attack": self.freeze_a.value() / 1000.0,
+            "release": self.freeze_r.value() / 1000.0})
         st = self.settings.setValue
         for name, w in (("size", self.freeze_size), ("smear", self.freeze_smear),
                         ("pitch", self.freeze_pitch), ("a", self.freeze_a),
@@ -11199,6 +12716,7 @@ All three sit next to the program.</li>
         and put the take's frames on screen for the sound that plays."""
         r, self._perf_result = self._perf_result, None
         self._perf_poll_n += 1
+        self._poll_loop()
         if self._perf_poll_n % 10 == 0:                # 5 times a second: the knobs
             self._perf_refresh_ready()
         if r is not None:
@@ -11296,7 +12814,7 @@ All three sit next to the program.</li>
                 self._auto_fx_apply(styles, seed)
             self._auto_song_plan(pl)                   # auto song: this section's plan
             self.tempo.set_bpm(pl.bpm)
-            self.tempo.anchor = pl.loop_t0 if pl.loop_t0 else time.monotonic()
+            self.tempo.anchor = self._heard(la, pl.loop_t0) if pl.loop_t0 else time.monotonic()
             self._show_live_bpm()
             self._link_push(pl.bpm)                    # and so does the Link session
             self._link_transport(True)                 # which plays now, if it did not
@@ -11310,7 +12828,7 @@ All three sit next to the program.</li>
         pl.set_rate(self.tempo.bpm / max(1e-6, pl.bpm) * self._nudge_factor())
         if pl.loop_t0 and not pl.filling:
             bar_s = 4 * 60.0 / self.tempo.bpm
-            off = (pl.loop_t0 - self.tempo.anchor) % bar_s
+            off = (self._heard(la, pl.loop_t0) - self.tempo.anchor) % bar_s
             if off > bar_s / 2:
                 off -= bar_s
             if abs(off) > 0.002:
@@ -11460,11 +12978,12 @@ All three sit next to the program.</li>
     def toggle_take(self):
         """R / the button / a footswitch later: start or stop a take."""
         audio = self.through if (self.through is not None and self.through.running
-                                and self.through.in_name) else None
+                                and (self.through.in_name      # the input, or the radio
+                                     or self._radio_station is not None)) else None   # in its place
         video = self.backdrop.live_source()       # the capture device on screen
         if not self.takes.recording and audio is None and video is None:
-            self.log.appendPlainText("take: nothing to record, switch the live input "
-                                     "and/or the video input on")
+            self.log.appendPlainText("take: nothing to record, switch the live input, "
+                                     "the radio and/or the video input on")
             self.rec_btn.setChecked(False)
             return
         self.takes.pre_roll = self.take_pre.value()
@@ -11519,7 +13038,7 @@ All three sit next to the program.</li>
             rec["marks"].append((None, self._show_rec_label(sec)))
         self._show_rec_timer.start(500)
         self._show_rec_faces()
-        self.log.appendPlainText(f"recording: {folder.name}/ (master, 5 buses, MIDI)")
+        self.log.appendPlainText(f"recording: {folder.name}/ (master, 6 buses, MIDI)")
 
     def _show_record_stop(self):
         rec, self._show_rec = self._show_rec, None
@@ -11656,7 +13175,7 @@ All three sit next to the program.</li>
             f"no takes  ·  {free}" if not n else
             f"{n} take{'s' if n > 1 else ''}, {sum(t.seconds for t in self.takes.takes):.0f} s, "
             f"{self.takes.nbytes / 1e9:.1f} GB in RAM, {free}"
-            + (f"  ·  writing {self.takes.pending} to videos/" if self.takes.pending
+            + (f"  ·  writing {self.takes.pending} to disk" if self.takes.pending
                else (f"  ·  {len(self.takes.unsaved())} not on disk yet"
                      if self.takes.unsaved() else "")))
 
@@ -11718,6 +13237,8 @@ All three sit next to the program.</li>
             self.log.appendPlainText(f"{take.name}: saved {names}")
         if any(str(p).lower().endswith(VIDEO_EXTS) for p in paths):
             self.videos_tree.refresh()             # the set folder shows up in Videos
+        elif paths:
+            self.samples_tree.refresh()            # sound alone (the radio's): in Samples
         if self.takes.pending == 0 and not self.takes.recording:
             self._takes_changed()                  # back to the plain status line
 
@@ -11850,6 +13371,7 @@ All three sit next to the program.</li>
                 self._show_record_stop()               # its files closed before the stream goes
             self.through.stop()
             self.through = None
+            self._loop_reset()                         # the loop went with its engine
         if not out_name:
             why = audio_status() or "no output device chosen"
             self.through_status.setText(f"not open: {why}. Songs play through Qt, no racks")
@@ -11872,6 +13394,7 @@ All three sit next to the program.</li>
         self.through.stem_solo = {st for st, b in self.perf_stem_solos.items() if b.isChecked()}
         self._push_voices(self.through)
         self._push_afx()
+        self._push_engine_sets()
         self.through.inserts = self.inserts
         self._midi_out_apply()
         self.through.start()
@@ -11882,13 +13405,7 @@ All three sit next to the program.</li>
         src = self.through_in.currentText() if in_name else "output only"
         self.log.appendPlainText(f"audio: {src} -> {self.through_out.currentText()}, "
                                  f"{self.through.block} frames at {self.through.sr} Hz")
-        if self.live_on.isChecked():                 # the analysis follows the input
-            if in_name:
-                self.live.start_external(self.through_in.currentText(), self.through.sr)
-            elif self.live.external:
-                err = self.live.start(self.live_device.currentData())
-                if err:
-                    self.log.appendPlainText(f"live: {err}")
+        self._live_follow_input(restart=True)        # the analysis follows the input
         QTimer.singleShot(2500, self._update_afx_status)
 
     def _poll_through(self):
@@ -11916,7 +13433,8 @@ All three sit next to the program.</li>
         if self._through_ticks % 10 == 0:
             s = la.stats()
             db = lambda p: f"{20 * math.log10(max(p, 1e-5)):.0f} dB"
-            src = f"in {db(s['in_peak'])}" if la.in_name else "output only"
+            tag = "in" if la.in_name else "radio" if self._radio_station is not None else ""
+            src = f"{tag} {db(s['in_peak'])}" if tag else "output only"
             mode = f"{s['mode']}  ·  " if s.get("mode") else ""
             text = (f"{mode}{src}  out {db(s['out_peak'])}  ·  dsp {s['load']:.0%} "
                     f"peak {s['peak']:.0%}  ·  "
@@ -12133,7 +13651,7 @@ All three sit next to the program.</li>
         """A new song starts: one ticked video plays as is, several pick a
         random one (a different one than now when possible)."""
         pool = self._song_videos()
-        if not pool:
+        if not pool or self._loop_pic is not None:      # a looped video keeps the picture
             return
         if len(pool) == 1:
             if self.backdrop.current != pool[0]:
@@ -12405,7 +13923,7 @@ All three sit next to the program.</li>
             return 1.0
         return max(0.0, 1.0 - (pos - start) / max(1.0, end - start))
 
-    def _video_state(self):
+    def _video_look(self):
         """Effect state for the frame being drawn, from the playhead: the
         song's, or in live mode the tap-tempo clock with the input's loudness.
         With nothing playing (idle) the ticked effects of the Video FX tab
@@ -12713,7 +14231,7 @@ All three sit next to the program.</li>
         if hasattr(self, "afx_status"):
             self._update_afx_status()
         if state == QMediaPlayer.PlayingState and not self.player.streaming \
-                and any(sp.value() != (1.0 if k == "vol" else 0.0) for (_c, k), sp in self.afx.items()):
+                and any(sp.value() != AFX_REST[k] for (_c, k), sp in self.afx.items()):
             self.log.appendPlainText("audio fx: the song plays through Qt, the racks do not "
                                      "apply; the audio output is not open (Settings tab)")
         if state == QMediaPlayer.PlayingState and self.auto_hide.isChecked():
@@ -12873,6 +14391,8 @@ All three sit next to the program.</li>
             self.worker.wait(2000)
         if getattr(self, "fetch_worker", None) is not None:
             self.fetch_worker.stop()
+        if getattr(self, "split_worker", None) is not None:
+            self.split_worker.stop()
         event.accept()
         if getattr(self, "_wipe_settings", False):
             # once the event loop is done: the timers that write settings

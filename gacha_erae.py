@@ -187,7 +187,8 @@ class Widget:
 class Fader(Widget):
     """One value along the long side, filled up to it; `bipolar` fills from
     the middle; `meter` names a second value drawn as a thin bar on the
-    right edge (the output level next to the volume)."""
+    right edge (the output level next to the volume). A read of None is a
+    knob with nothing to move (greyed in the app): the track alone, no head."""
 
     def __init__(self, rect, ident, colour, label=None, bipolar=False, meter=None):
         super().__init__(rect, label or ident)
@@ -207,7 +208,10 @@ class Fader(Widget):
 
     def paint(self, px, read, now):
         v = read(self.ident)
-        v = 0.0 if v is None else max(0.0, min(1.0, float(v)))
+        if v is None:                            # nothing to move there: the track, no head
+            self.fill(px, dim(self.colour, 0.04))
+            return
+        v = max(0.0, min(1.0, float(v)))
         n = self.h if self.vertical else self.w
         mw = 1 if self.meter and self.vertical and self.w >= 3 else 0
         lo, hi = (0.5, v) if self.bipolar else (0.0, v)
@@ -723,13 +727,22 @@ def page_racks():
     items = [(f"focus_{ch}", AMBER, "toggle", f"focus {ch}") for ch in CHANNELS]
     items += [(f"focus_{v}", ORANGE, "toggle", f"focus {VOICE_SHORT[v]}") for v in VOICES]
     ws += _pads_row(18, 4, items, gap=1)
-    fx = [(f"afx_{k}", BLUE if k not in ("pitch",) else VIOLET, k,
-           {"bipolar": k == "pitch"}) for k in AUDIO_FX]
+    # the players' two knobs first, as in the Audio FX grid: how long each
+    # sample plays and the share of the samples cut short at random (no head
+    # on either while the live input is focused: it has no samples)
+    fx = [("afx_decay", GREEN, "decay: how long each sample plays, whole at the top, the "
+                               "shortest at the bottom"),
+          ("afx_decayrnd", MAGENTA, "decay random: the share of the samples cut short at "
+                                    "random lengths, none at the bottom")]
+    fx += [(f"afx_{k}", BLUE if k not in ("pitch",) else VIOLET, k,
+            {"bipolar": k == "pitch"}) for k in AUDIO_FX]
     fx.append(("avol", AMBER, "channel volume"))
     ws += _faders_row(0, 17, fx, gap=1)
     return Page("racks", "Racks", ws, "the focus pads (the five channels, the seven drum "
-                "voices), then the focused rack's eleven effects and its volume as faders; "
-                "two fingers move two faders at once")
+                "voices), then the focused rack as fourteen faders: its decay (green) and "
+                "its decay random (magenta), without a head while the live input is "
+                "focused, its eleven effects and its volume; two fingers move two faders "
+                "at once")
 
 
 def page_picture():

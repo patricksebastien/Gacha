@@ -19,6 +19,7 @@ the frames each sound was cut from.
     sec = render_section(mat, seed=3, bpm=124, kind="outro", outro_style="tape_stop")
     sec.stems["kick"]                             # (n, 2) float32 at 44.1 kHz
     sec.events                                    # [t, src, off, dur, rate, role, vel]
+    sec.onsets["kick"]                            # [s]: where each sample of the stem starts
     shot = render_oneshot(mat, seed)              # a single hit/chop for a footswitch
 
 Everything musical is borrowed from the engine: patterns, humanising, the
@@ -198,7 +199,7 @@ class Material:
 class Section:
     def __init__(self, kind, bpm, bars, seed, stems, events, notes, root=None,
                  drum_style=None, style=None, salts=None, force=(), kit_salts=None,
-                 mode=None, sub_notes=None, feel=None, drum_kind=None):
+                 mode=None, sub_notes=None, feel=None, drum_kind=None, onsets=None):
         self.kind, self.bpm, self.bars, self.seed = kind, bpm, bars, seed
         self.salts = dict(salts or {})  # {stem: int}: each part's stream of chance (a shuffle)
         self.kit_salts = dict(kit_salts or {})   # {voice: int}: the drum carved again (its sound)
@@ -209,6 +210,10 @@ class Section:
         self.style = style              # an intro's or an outro's style, else None
         self.stems = stems              # {stem: (n, 2) float32 @ SR}, all n equal (SECTION_STEMS)
         self.events = events            # [[t, src, off, dur, rate, role]] t in s
+        # {stem: [s]}: where each sample placed in the stem starts (a hit, a
+        # chop, a one-shot, a layer's loop coming round, a sub note), sorted;
+        # the racks' decay counts from these (gacha_audio.SectionPlayer)
+        self.onsets = dict(onsets or {})
         self.notes = notes              # human-readable what-went-in
         self.root = root                # note name of the layers ("A#"), for the sub and the tint
         self.mode = mode                # its key's "major" or "minor", for the voicing
@@ -341,6 +346,12 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
     n = int(round(bars * bar * SR))
     stems = {s: np.zeros((n, 2), np.float32) for s in SECTION_STEMS}
     events, notes = [], []
+    onsets = {s: [] for s in SECTION_STEMS}           # the frame each sample placed starts at
+
+    def mark(stem, t):
+        # where the sound itself starts in the stem (an event's time is the
+        # hit's own, before the clamp to the loop's start, rounded for the MIDI out)
+        onsets[stem].append(int(t) % n)
 
     def drums_mix():
         return sum(stems[v] for v in VOICES)
@@ -442,6 +453,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
                     hit = E.panned(hit, rd.uniform(-pan_drums, pan_drums))
                 for rp, rv in reps:
                     _place_wrap(stems[role], hit, max(0, rp), rv * gains[role])
+                    mark(role, max(0, rp))
         for _roll in range(drung.rolls if drung is not None else 1):
             if "hihat" not in active or rd.random() >= k.glitch_chance * dfeel.glitch:
                 continue
@@ -459,6 +471,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
                 h = E.panned(hit, np.sin(t * np.pi * 2) * 0.7) if pan_drums > 0 else hit
                 gpos = bar_start + int(s * step_len * SR) + i * spacing
                 _place_wrap(stems["glitch"], h, gpos, g)
+                mark("glitch", gpos)
                 ev(gpos, gsrc[0], gsrc[1], spacing, 1.0, "glitch", gv)
     notes.append(f"drums {drum_style}: {', '.join(active) or 'none'}"
                  + (f", the {feel_name} feel" if feel_name != drum_style else "")
@@ -487,6 +500,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
             swell = np.vstack([np.zeros((n - len(clip), 2), np.float32), clip])
         ramp = (np.linspace(0.15, 1.0, len(swell)) ** 2)[:, None]
         stems["events"] += swell * ramp * 0.55
+        mark("events", max(0, n - len(clip)))
         notes.append(f"swell <- {src}")
     elif intro_kind == "collage" and mat.names:
         # scattered one-shots: a field-recording scene, no beat
@@ -504,6 +518,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
             clip = E.panned(clip, rx.uniform(-spread, spread))
             pos = rx.randint(0, max(1, n - len(clip)))
             _place_wrap(stems["events"], clip, pos, rx.uniform(0.3, 0.5))
+            mark("events", pos)
             ev(pos, src, c_off, c_dur, 1.0, "collage")
         notes.append("collage intro")
 
@@ -558,6 +573,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
         while lp < n:
             ev(lp, src, w_off + w_len if rev else w_off, min(mat_n, n - lp),
                -rate if rev else rate, "texture")
+            mark("layers", lp)
             lp += step_n
         lvl = rl.uniform(k.layer_level_min, k.layer_level_max) * (1.4 if kind == "break" else 1.0) \
             * feel.layer_level
@@ -610,6 +626,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
                 if cf.chop_swing and spb == 16 and E.swung(st, cf):   # swung with the drums
                     cpos += int(swing * E.swing_steps(cf))
                 _place_wrap(stems["chops"], piece, cpos, k.chop_gain * cf.chop_gain)
+                mark("chops", cpos)
                 ev(cpos, src, p_off, p_dur, p_rate, "chop")
             notes.append(f"chops <- {src}")
 
@@ -622,6 +639,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
         shot = render_oneshot(mat, rx.randrange(1 << 30), beat, pan_events, feel)
         pos = int(round(rx.uniform(0.0, n / grid - 1)) * grid)
         _place_wrap(stems["events"], shot["clip"], pos, shot["gain"])
+        mark("events", pos)
         ev(pos, shot["src"], shot["off"] * SR, shot["dur"] * SR, shot["rate"], "oneshot")   # ev takes frames
         notes.append(f"event <- {shot['src']}")
 
@@ -677,6 +695,8 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
                 ref = E.rms(mix) or E.rms(drums)
                 sub *= k.sub_level * ref / E.rms(sub[active])
                 stems["sub"] += sub
+                for h in hits:                       # (pos, midi, length): each note a start
+                    mark("sub", h[0])
                 played = " ".join(sub_notes[b] for b in sorted(sub_notes))
                 notes.append(f"sub {root} {mode}: {len(hits)} notes over {len(sub_notes)} "
                              f"bars ({played})")
@@ -716,6 +736,7 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
                 out = np.vstack([out, np.zeros((n - len(out), 2), np.float32)])
             stems[s] = np.ascontiguousarray(out[:n], dtype=np.float32)
         events = [e for e in events if e[0] * SR < body_n]
+        onsets = {s: [t for t in ts if t < body_n] for s, ts in onsets.items()}
         notes.append(f"outro {style}: {body_n / SR / bar:.1f} bars then {tail_n / SR:.1f} s out")
 
     kit = [v for v in VOICES if v != "sub"]
@@ -733,7 +754,8 @@ def render_section(mat, seed, bpm, bars=8, kind="groove", pan_drums=0.3,
     return Section(kind, bpm, bars, seed, stems, events, notes, root=root,
                    drum_style=drum_style, style=style, salts=salts, force=force,
                    kit_salts=kit_salts, mode=mode, sub_notes=sub_notes, feel=feel_name,
-                   drum_kind=dkind if dkind != kind else None)
+                   drum_kind=dkind if dkind != kind else None,
+                   onsets={s: [t / SR for t in sorted(set(ts))] for s, ts in onsets.items()})
 
 
 SECTION_ROOT_MAX_S = 8.0     # the chroma looks at this much of the layers at most

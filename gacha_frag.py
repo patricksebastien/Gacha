@@ -355,14 +355,16 @@ class Fragments:
         v.g_gain = np.concatenate([v.g_gain, np.array([[gl], [gr]], np.float32)], axis=1)
         v.spawned += 1
 
-    def block(self, stems, n, bar_f, t0, rate, locked, out, bs):
+    def block(self, stems, n, bar_f, t0, rate, locked, out, bs, dgain=None):
         """The voices into `out` ({stem: (2, bs)}, the section's block,
         every stem present): the section ducked by the voices' gates, the
         grains added, through the same stems. `t0` is the transport frame
         at the block's start, `rate` the transport's rate (frames per
         output frame), `locked` whether the section keeps its pitch under
-        it (then so do the grains). Returns the duck at the block's end,
-        0..1 (the hits go out under 0.5)."""
+        it (then so do the grains). `dgain`: the racks' decay
+        (gacha_fx.Decay.gain), f(stem, loop frames) -> a gain or None, so
+        a stem's grains are cut as the stem is. Returns the duck at the
+        block's end, 0..1 (the hits go out under 0.5)."""
         div, size, rfrac, motion, pitch, speed, repeats, shape, dirn, play, A, D, S, R = \
             self._settings()
         self._requests(t0, bar_f, n, div)
@@ -454,6 +456,11 @@ class Fragments:
                 win = (w * on).astype(np.float32) * gain
                 wg = win[None, :, :] * v.g_gain[:, :, None]            # (2, G, bs): the pan in
                 sv = stk[:, :, i0] * (1.0 - fr) + stk[:, :, i1] * fr   # (stems, 2, G, bs), one gather
+                if dgain is not None:                                   # the decay, per stem
+                    for si, name in enumerate(self._names):
+                        dg = dgain(name, i0)                            # (G, bs), or None
+                        if dg is not None:
+                            sv[si] *= dg
                 add += (sv * wg[None]).sum(axis=2) * env
                 v.g_age = v.g_age + bs
                 keep = v.g_age < v.g_len

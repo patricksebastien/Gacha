@@ -25,7 +25,9 @@ glitch the live sound, so it does not happen during the show: the takes
 stay in RAM and save() writes the ones not yet on disk when asked, which
 the app does when it quits (and on its save button). `archive_on_stop`
 brings back writing each take the moment it stops, for a machine that
-can afford it.
+can afford it. A take with no picture (the radio's, or one made with the
+video input off) is a wav, and a wav belongs with the samples: with
+`audio_dir` set those are written there instead, a set of the Samples tab.
 """
 import queue
 import re
@@ -176,18 +178,21 @@ class TakeStore(QObject):
     `archive_dir`: the folder (or None) takes are written into, by a
     background worker, one take at a time: on save(), and with
     `archive_on_stop` also the moment each take stops. `saved(take, paths,
-    error)` fires from that worker (error is "" when it went well)."""
+    error)` fires from that worker (error is "" when it went well).
+    `audio_dir`: where a take with sound alone goes instead (None: the
+    same folder)."""
 
     changed = Signal()
     saved = Signal(object, list, str)
 
     def __init__(self, pre_roll=0.0, limit=60.0, max_bytes=12e9, parent=None,
-                 archive_dir=None, archive_on_stop=False):
+                 archive_dir=None, archive_on_stop=False, audio_dir=None):
         super().__init__(parent)
         self.pre_roll = float(pre_roll)
         self.limit = float(limit)
         self.max_bytes = float(max_bytes)
         self.archive_dir = Path(archive_dir) if archive_dir else None
+        self.audio_dir = Path(audio_dir) if audio_dir else None
         self.archive_on_stop = bool(archive_on_stop)
         self.takes = []
         self.level = False                       # new takes levelled (see Take.engine_audio)
@@ -200,8 +205,9 @@ class TakeStore(QObject):
         self._jobs = queue.Queue()               # (take, folder) for the worker
         self._worker = None
         self.pending = 0                         # takes queued or being written
-        if self.archive_dir is not None:         # a second session today: count on
-            self._n = self._on_disk(self.archive_dir)
+        for folder in (self.archive_dir, self.audio_dir):   # a second session today: count on
+            if folder is not None:
+                self._n = max(self._n, self._on_disk(folder))
 
     @staticmethod
     def _on_disk(folder):
@@ -277,10 +283,19 @@ class TakeStore(QObject):
         return take
 
     # ------------------------------------------------------------ to disk
+    def folder_for(self, take, folder):
+        """Where `take` is written when `folder` is asked: a take with
+        sound alone bound for the archive goes to `audio_dir` instead."""
+        if self.audio_dir is not None and self.archive_dir is not None \
+                and Path(folder) == self.archive_dir and len(take.frames) <= 1:
+            return self.audio_dir
+        return Path(folder)
+
     def archive(self, take, folder):
-        """Queue `take` for the background worker to write into `folder`."""
+        """Queue `take` for the background worker to write into `folder`
+        (or where folder_for() sends it)."""
         self.pending += 1
-        self._jobs.put((take, Path(folder)))
+        self._jobs.put((take, self.folder_for(take, folder)))
         if self._worker is None or not self._worker.is_alive():
             self._worker = threading.Thread(target=self._work, name="take-archive",
                                             daemon=True)
@@ -382,7 +397,7 @@ class TakeStore(QObject):
         out = []
         for t in takes:
             try:
-                out += t.save(folder)
+                out += t.save(self.folder_for(t, folder))
             except RuntimeError as e:
                 print(f"takes: {e}")
         return out

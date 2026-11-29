@@ -8,11 +8,12 @@ a MIDI binding); every recording is a folder of its own under recordings/:
     recordings/2026-10-16_213045/
         master.wav        stereo, 24-bit: the output itself (after the racks,
                           the VST inserts, the gain, the limiter, the click)
-        live.flac         the five buses, stereo 24-bit each, after their
+        live.flac         the six buses, stereo 24-bit each, after their
         drums.flac        racks and their F1-F4 (a muted stem is silence),
         layers.flac       before the freeze, the inserts and the gain: the
         chops.flac        stems to mix again in a DAW, sample-aligned with
         events.flac       the master
+        loop.flac         (the looped file, gacha_loop: silence without one)
         midi.mid          what left the MIDI out (notes, CCs), placed as heard
         meta.json         the start, the tempo, the sections as they landed
 
@@ -20,7 +21,7 @@ The buses go one file each because FLAC stops at 8 channels (libsndfile
 refuses 10), and a DAW takes stereo files one per track anyway.
 
 ShowRecorder lives in the audio engine: the audio thread hands it a
-(12, block) array per block (push()), a writer thread of its own encodes
+(14, block) array per block (push()), a writer thread of its own encodes
 and writes, so the audio thread never waits for the disk; libsndfile runs
 without the interpreter's lock (cffi lets it go), so the encoding does not
 hold the audio thread up either. FLAC and WAV are integers: a bus louder
@@ -40,7 +41,7 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-BUSES = ("live", "drums", "layers", "chops", "events")   # rows 2.. of a pushed block, in pairs
+BUSES = ("live", "drums", "layers", "chops", "events", "loop")   # rows 2.. of a pushed block, in pairs
 ROWS = 2 + 2 * len(BUSES)                                # the master first
 MIDI_KINDS = ("note_on", "note_off", "control_change", "program_change", "pitchwheel")
 TPB = 480                                                # MIDI ticks per beat

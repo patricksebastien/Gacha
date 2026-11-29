@@ -7,11 +7,19 @@ path can carry effects and, later still, the generated material.
 
 Built on PortAudio (the sounddevice package) with Python in the loop:
 
-    input device --read--> [analysis tap] -> live rack -> sync delay ----+
+    input device --read--+-> [analysis tap] -> live rack -> sync delay --+
+    radio (gacha_radio) -+                                               |
     section player: 7 drum voices x sqrt(A/B) -> mute -> voice racks -+  |
                     layers, chops, one-shots x sqrt(A/B) -------------+  |
     song player (a render's stems) -------------------------+-> 4 stem   +-> VST3 inserts -> gain -> limiter -->write--> output
-                                                               racks, F1-F4    (gacha_vst)
+                                                               racks, F1-F4 |  (gacha_vst)
+    loop player (a file on the clock's bar, gacha_loop) -> loop rack -------+
+
+The radio (gacha_radio.RadioStream, `radio`): a station of the internet,
+decoded by an ffmpeg beside us into a ring, is added to the input's block
+before anything reads it, so it is the tape wherever there is one: the
+analysis, the takes' dry sound, the live rack, the A side of the pedal, the
+live bus of the recording. With no input device it is the input.
 
 The drum voices (gacha_fx.VOICES: kick, snare, closed and open hat, ride,
 hat stutter, sub) each have a rack of their own and a mute and a solo; the
@@ -63,6 +71,8 @@ occasional over- or underrun over long runs is normal.
     la.switch("solo", "kick", True)        # soloed: every other voice out
     la.quant = 1 / 8                       # the switches, events and bursts land on eighths
     la.racks["snare"].amounts["delay"]     # each voice has its own rack
+    la.racks["snare"].amounts["decay"]     # how long its hits play: 1 whole, 0 10 ms (below)
+    la.fx_set["dly_fb"] = 60.0             # the effects' settings (gacha_fx.FX_SET), by name
     la.song.load(path); la.song.play()     # a generated song, its stems through the racks
     la.beat_s = 0.5                        # the delays' beat
     la.gain, la.mute                       # ramped, click-free
@@ -75,6 +85,29 @@ occasional over- or underrun over long runs is normal.
     la.midi_out = MidiOut()                # the drum hits as notes (gacha_midi)
     la.midi_lead_ms = 25.0                 # sent this early: the receiver's latency
     la.clock_cmd = ("start", t0)           # the clock alone: a MIDI Start on that bar; ("stop",)
+    la.loop.load({"loop": y}, beats, key)  # a file looped on the bar (gacha_loop.LoopPlayer),
+    la.loop.play(); la.loop.stop()         # through la.racks["loop"], not under A/B
+    la.radio.play(url, name, ffmpeg)       # a station into the live input's place (gacha_radio)
+    la.radio.gain = 0.8; la.radio.stop()   # its level; la.radio.state() says how it is doing
+
+The decay (gacha_fx.Decay): a rack's decay knob is how long each sample of
+its channel plays, and a rack only gets the channel's mix, so the players
+apply it where they read the stems, from the starts of the samples: a
+section's come with it (queue()'s `onsets`, every placement of the render,
+the sub's notes too), a song's from its event timeline (onset_tables). The
+gain belongs to the frame read, so a repeat, a break's slices, a rewind,
+the stretch and the fragments carry it; a one-shot and a drum pad decay
+from their own start. The drums rack's knob shortens every voice, a
+voice's own that voice further; the live input has none. An auto fx move
+on a decay (set_moves) closes it by its amount for as long as it is on:
+the decay in force is the knob's times (1 - the move), so a move of 0.7 on
+a knob at 1 is a decay of 0.3, and one of 1 the shortest there is. The
+decay random, the knob under it, leaves it to chance sample by sample
+(gacha_fx's note): the share of the samples picked is the knob, each
+picked one cut short by its own draw, made again every time the loop's
+own read comes to it. A move on it (auto fx drums, auto song) raises it
+for as long as it is on: the random in force is the larger of the knob and
+the move.
 
 MIDI out: every drum hit of the section and the song is in their event
 timelines (role, time, velocity), rendered before it sounds, so the block
@@ -114,14 +147,17 @@ try:
 except (ImportError, OSError) as e:        # no package, or no libportaudio
     sd = None
     SD_ERROR = str(e)
-from gacha_frag import Fragments
-from gacha_freeze import Freeze
+from gacha_frag import FRAGMENTS, Fragments
+from gacha_freeze import FREEZE, Freeze
 from gacha_metro import Metronome, VEL as METRO_VEL
-from gacha_fx import ALL_CHANNELS, Gestures, Rack, STEM_CHANNELS, VOICES
+from gacha_fx import (ALL_CHANNELS, AT_SOURCE, DECAY_OFF, Decay, FX_SET, Gestures, LOOP, Rack, STEM_CHANNELS,
+                      VOICES, onset_table)
+from gacha_loop import LoopPlayer
+from gacha_radio import RadioStream
 from gacha_showrec import BUSES as SHOW_BUSES, ROWS as SHOW_ROWS, ShowRecorder
 from gacha_midi import DRUM_NOTES, DRUM_ROLES, ROOT_ROLES, ROOT_VEL, root_shift, style_offset
 
-assert SHOW_BUSES == ("live",) + tuple(STEM_CHANNELS)    # the recording's rows, in the mix's order
+assert SHOW_BUSES == ("live",) + tuple(STEM_CHANNELS) + (LOOP,)   # the recording's rows, in the mix's order
 assert VOICES[:len(DRUM_ROLES)] == DRUM_ROLES      # one voice per MIDI role, then the sub
 
 SR = 48000
@@ -359,6 +395,37 @@ def table_hits(table, lo, hi, shift, out):
         out.append((int(t[i]) + shift, roles[i], float(vels[i]), int(semis[i])))
 
 
+# the stem a role of the event timeline sounds in, for the decay (the drums:
+# their own voice in a section, the drums stem in a song)
+ROLE_STEM = {"texture": "layers", "chop": "chops", "oneshot": "events", "swell": "events",
+             "collage": "events"}
+
+
+def onset_tables(onsets, events, sr, stems, n=None):
+    """Where the samples of each stem start, for the decay (gacha_fx.Decay):
+    {stem: onset_table} for the stems of `stems` (names) with a start.
+    `onsets`: {stem: [seconds]}, a section's own (gacha_section, every
+    placement of the render); without it they are read off the event
+    timeline `events` ([t, src, off, dur, rate, role, ...]), each role in
+    its stem (ROLE_STEM; a drum in its voice when that is a stem, else in
+    the drums). `n`: the loop's length in frames, None for a song."""
+    per = {}
+    if onsets:
+        for name, ts in onsets.items():
+            if name in stems and ts:
+                per[name] = [int(round(float(t) * sr)) for t in ts]
+    else:
+        for e in events or ():
+            if len(e) < 6:
+                continue
+            role = e[5]
+            name = role if role in stems else \
+                ROLE_STEM.get(role, "drums" if role in DRUM_ROLES else None)
+            if name in stems:
+                per.setdefault(name, []).append(int(round(float(e[0]) * sr)))
+    return {name: onset_table(fr, n) for name, fr in per.items()}
+
+
 PHRASE_BARS = 4        # a live break lands on these bars' one (the loop's end too)
 BREAK_KINDS = ("glitch", "repeat", "roll", "rewind", "echo out", "riser")   # SectionPlayer.fill
 HOLD_KINDS = ("glitch", "repeat", "roll")   # breaks whose picture holds the slice's frame
@@ -459,7 +526,13 @@ class SectionPlayer:
     Sampler way, in place of the section (ducked by the voice's envelope,
     the transport running on underneath), through the same stems, after
     everything above; the hits stay in while the duck is under half.
-    `frag_state()` tells the picture and the status what sounds."""
+    `frag_state()` tells the picture and the status what sounds.
+
+    The decay (`dec`, a gacha_fx.Decay; the module note): each stem's
+    samples closing after their start by its rack's decay knob, applied
+    to every read of the stems here (the loop, a repeat's cells, a
+    break's slices and its echo, the stretch's grains, the fragments) and
+    to the one-shots; the bursts and a break's swell are left whole."""
 
     def __init__(self, sr):
         self.sr = sr
@@ -537,6 +610,8 @@ class SectionPlayer:
         self._ola_prev = None                # where the last grain was cut (WSOLA)
         self._L = 0                          # the lookahead in transport frames this block
         self.frag = Fragments(sr)            # the fragments (class note), after the render
+        self.dec = Decay(sr)                 # the decay (class note): LiveAudio sets its values
+        self._grain_fresh = None             # a grain's new ground for the decay random, see _render
 
     @property
     def playing(self):
@@ -765,13 +840,17 @@ class SectionPlayer:
         return i0, i1, fr, g
 
     @staticmethod
-    def _read(data, plan):
+    def _read(data, plan, dg=None):
+        """`data` read through `plan`; `dg`: the decay's gain for the
+        plan's frames."""
         idx, i1, fr, g = plan
         blk = data[:, idx]
         if i1 is not None:
             blk = blk * (1.0 - fr) + data[:, i1] * fr
         if g is not None:
             blk = blk * g
+        if dg is not None:
+            blk = blk * dg
         return blk
 
     def _grains(self, P, o0, rep, fresh):
@@ -821,6 +900,10 @@ class SectionPlayer:
             grain = data[:, idx] * WIN
             if g is not None:
                 grain = grain * g
+            dg = self.dec.gain(name, idx, None, self._grain_fresh)   # the decay, of the
+                                                         # frames it is cut from
+            if dg is not None:
+                grain = grain * dg
             a = o % OLA_N
             if o < o0:                                   # the grain before the first
                 cut = o0 - o
@@ -854,13 +937,22 @@ class SectionPlayer:
         plan = self._plan(P, rep) if (not use or was != use) else None
         grains = self._grains(P, o0, rep, not was) if use else None
         xf = np.linspace(0.0, 1.0, n_out, dtype=np.float32) if was != use else None
+        run = None                                       # the plain read: frames in a row
+        if plan is not None and self.dec.on and rep is None and plan[1] is None and n_out \
+                and int(plan[0][-1]) - int(plan[0][0]) == n_out - 1:
+            run = (int(plan[0][0]), n_out)
+        # the loop's own forward read (no repeat): the samples it enters draw
+        # anew for the decay random; a stretch's grain from its new half on
+        fresh = 0 if rep is None else None
+        self._grain_fresh = HOP if rep is None else None
         for name, data in self.stems.items():
+            dg = self.dec.gain(name, plan[0], run, fresh) if plan is not None else None
             if use:
                 blk = self._stretch(name, data, grains, o0, n_out)
                 if xf is not None:                       # varispeed fading out under it
-                    blk = blk * xf + self._read(data, plan) * (1.0 - xf)
+                    blk = blk * xf + self._read(data, plan, dg) * (1.0 - xf)
             else:
-                blk = self._read(data, plan)
+                blk = self._read(data, plan, dg)
                 if xf is not None and name in self._ola:   # the stretch's tail fading out
                     tail = self._stretch(name, data, [], o0, n_out)
                     blk = blk * xf + tail * (1.0 - xf)
@@ -1070,8 +1162,11 @@ class SectionPlayer:
             D = int(rng.choice([3 * sx, 3 * sx, 2 * sx, 4 * sx]))   # a dotted 8th mostly
             C = start + cut                             # the cut, a loop frame
             src_i = (C - D + np.arange(D)) % n
-            extra = {"echo": {"rings": {name: data[:, src_i] * ECHO_FB
-                                        for name, data in self.stems.items()},
+            rings = {}
+            for name, data in self.stems.items():
+                dg = self.dec.gain(name, src_i)         # the slice as it sounded, decayed
+                rings[name] = data[:, src_i] * (ECHO_FB if dg is None else dg * ECHO_FB)
+            extra = {"echo": {"rings": rings,
                               "prev": {name: np.zeros(2, np.float32) for name in self.stems},
                               "D": D, "fb": ECHO_FB, "pos": 0, "left": ECHO_REPEATS * D,
                               "at": cut, "on": False}}
@@ -1159,7 +1254,7 @@ class SectionPlayer:
         self.fill_armed = None
 
     def queue(self, stems, events, bpm, bars, bar_t0=None, start_bar=0, style=None,
-              root=None, mode=None, sub=None):
+              root=None, mode=None, sub=None, onsets=None):
         """The next section: on the loop's next bar while one plays, else
         from the next block, or, `bar_t0` given (monotonic seconds, the
         Link session's bar), exactly then as heard: the block's `now` is
@@ -1172,23 +1267,29 @@ class SectionPlayer:
         its second half). `style`: the drum style the hits were patterned
         in, `root` the section's note name and `mode` its major or minor,
         for the MIDI out's style voicing; `sub` the sub bass's note per
-        bar ({bar: name}) for the root rows."""
+        bar ({bar: name}) for the root rows. `onsets`: where each stem's
+        samples start ({stem: [seconds]}, the section's own), for the
+        decay; without it they are read off `events` (onset_tables)."""
         self.pending = (stems, events, bpm, bars, bar_t0,
                         drum_table(events, self.sr, style, bpm, root, bars * 240.0 / bpm,
                                    mode, sub),
-                        int(start_bar))
+                        int(start_bar),
+                        onset_tables(onsets, events, self.sr, stems,
+                                     next(iter(stems.values())).shape[1]))
         self._pend_covered = 0
         self.frag.prepare(stems)             # its stacked copy, here and not on the audio thread
 
-    def replace(self, stems, events, style=None, root=None, mode=None, sub=None):
+    def replace(self, stems, events, style=None, root=None, mode=None, sub=None, onsets=None):
         """The playing section's stems and events anew, the loop where it
         is: a shuffle (one part rendered again, the rest the same arrays).
         Lands on the next bar line, a block late at most; the same length
         as the loop or it is dropped. A section queued meanwhile wins, it
         replaces everything anyway; a break waits it out. `style`, `root`,
-        `mode` and `sub` as in queue()."""
+        `mode`, `sub` and `onsets` as in queue()."""
         self._replace = (stems, events, drum_table(events, self.sr, style, self.bpm, root,
-                                                   self.bars * 240.0 / self.bpm, mode, sub))
+                                                   self.bars * 240.0 / self.bpm, mode, sub),
+                         onset_tables(onsets, events, self.sr, stems,
+                                      next(iter(stems.values())).shape[1]))
         self.frag.prepare(stems)
 
     def waiting_for(self):
@@ -1236,6 +1337,7 @@ class SectionPlayer:
                 self.stopped = True
             self.stems, self.events, self.n, self.pos = None, [], 0, 0
             self._ev = None
+            self.dec.tables = {}
             self.fill_armed, self._echo, self.riser = None, None, None
             self.repeat, self._rep_anchor, self._heard = None, None, None
             self._rep_release = None
@@ -1244,12 +1346,13 @@ class SectionPlayer:
             self._ola, self._ola_on = {}, False
             self.frag.voices = []
             return
-        stems, events, bpm, bars, bar_t0, table, start_bar = p
+        stems, events, bpm, bars, bar_t0, table, start_bar, starts = p
         self._tfrac, self._hcov = 0.0, None
         self.frag.voices = []
         from_silence = self.stems is None
         self.stems, self.events, self.bpm, self.bars = stems, events, bpm, bars
         self._ev = table
+        self.dec.tables = starts
         self._covered, self._pend_covered = self._pend_covered, 0
         self.n = next(iter(stems.values())).shape[1]
         self.beat_frames = int(round(60.0 / bpm * self.sr))
@@ -1367,15 +1470,17 @@ class SectionPlayer:
         self.hits = []
         self.grid_i0, self.grid_lead = None, 0
         self.grid_off = 0
+        self.dec.begin()                              # the decay knobs for this block
         bar_f = 4 * self.beat_frames
         breaking = self.fill_armed or self._fill is not None
         crossed, self._bar_crossed = self._bar_crossed, False
         if self._replace is not None and self.stems is not None and crossed \
                 and not breaking and self.pending is None:
-            stems, events, table = self._replace
+            stems, events, table, starts = self._replace
             self._replace = None
             if next(iter(stems.values())).shape[1] == self.n:
                 self.stems, self.events, self._ev = stems, events, table
+                self.dec.tables = starts
                 self.replaced = True
         if self.pending is not None and (self.stems is None or (self.pos == 0 and not breaking)):
             wait = self.waiting_for()
@@ -1445,7 +1550,8 @@ class SectionPlayer:
                 self._hcov = None
             if self.frag.sounding or self.frag._req:
                 duck = self.frag.block(self.stems, self.n, 4 * self.beat_frames, i0 + f0, r,
-                                       self.locked, out, bs)   # the bar after a swap
+                                       self.locked, out, bs,   # the bar after a swap
+                                       self.dec.gain if self.dec.on else None)
                 if duck > 0.5:
                     self.hits = []
             self.pos = (i0 + m) % self.n
@@ -1481,7 +1587,7 @@ class SectionPlayer:
         if self.shots:
             ev = out.get("events")
             ev = np.zeros((2, bs), np.float32) if ev is None else ev.copy()
-            _, self.shots = self._sum_clips(self.shots, bs, ev)
+            _, self.shots = self._sum_clips(self.shots, bs, ev, self.dec.clip("events"))
             out["events"] = ev
         if self.bursts:
             out["burst"], self.bursts = self._sum_clips(self.bursts, bs)
@@ -1523,9 +1629,11 @@ class SectionPlayer:
             blk = np.zeros((2, bs), np.float32)
             if mo:
                 if bg is not None and name not in rolled:   # the loop on, under a roll
-                    blk[:, :mo] = data[:, bl] * (1.0 - fr) + data[:, bh] * fr
+                    seg, src = data[:, bl] * (1.0 - fr) + data[:, bh] * fr, bl
                 else:
-                    blk[:, :mo] = data[:, sl] * g_lo + data[:, sh] * g_hi
+                    seg, src = data[:, sl] * g_lo + data[:, sh] * g_hi, sl
+                dg = self.dec.gain(name, src)         # the decay, of the slice's own frames
+                blk[:, :mo] = seg if dg is None else seg * dg
             out[name] = blk
         e = self._echo
         if e is not None:                         # an echo out: its tail from the cut on
@@ -1539,7 +1647,7 @@ class SectionPlayer:
             self.riser = (min(1.0, k / max(1, on_n)), f["riser"]) if k < on_n else None
         if self.frag.sounding or self.frag._req:  # the fragments over the break too
             duck = self.frag.block(self.stems, self.n, 4 * self.beat_frames, self.grid_i0 + f0,
-                                   r, False, out, bs)
+                                   r, False, out, bs, self.dec.gain if self.dec.on else None)
             if duck > 0.5:
                 self.hits = []
         if self._ola:                             # the stretch, if it was on, starts over after
@@ -1612,11 +1720,12 @@ class SectionPlayer:
             self._echo = None
 
     @staticmethod
-    def _sum_clips(clips, bs, blk=None):
+    def _sum_clips(clips, bs, blk=None, dg=None):
         """Mix the next `bs` frames of every (clip, played) into one (2, bs)
         block (`blk`, added into, or a new one); played < 0 is a clip that
-        starts that many frames into the block. Returns the block and the
-        clips still sounding."""
+        starts that many frames into the block. `dg`: the decay of the
+        channel they go into (Decay.clip), each clip from its own start.
+        Returns the block and the clips still sounding."""
         if blk is None:
             blk = np.zeros((2, bs), np.float32)
         keep = []
@@ -1624,7 +1733,7 @@ class SectionPlayer:
             o, k = max(0, -k), max(0, k)
             n = min(bs - o, clip.shape[1] - k)
             if n > 0:
-                blk[:, o:o + n] += clip[:, k:k + n]
+                blk[:, o:o + n] += clip[:, k:k + n] if dg is None else clip[:, k:k + n] * dg(k, n)
             if k + n < clip.shape[1]:
                 keep.append((clip, k + n))
         return blk, keep
@@ -1634,7 +1743,9 @@ class SongPlayer:
     """A generated song into the live mix: its stems file (8 channels, next
     to the wav) or, failing that, the mix as the "layers" stem. Loaded and
     resampled on a thread; play/pause/stop/seek from the GUI thread, block()
-    from the audio thread."""
+    from the audio thread. The racks' decay (`dec`, the module note) cuts
+    its stems too, from the starts in its event timeline (set_events; the
+    drums one stem, every hit of the kit a start), not the mix alone."""
 
     STEMS = STEM_CHANNELS
 
@@ -1655,6 +1766,7 @@ class SongPlayer:
         self.bpm = None                       # its tempo, for the root notes' length
         self.lookahead = 0
         self.hits = []
+        self.dec = Decay(self.sr)             # the decay: LiveAudio sets its values
 
     def set_events(self, events, style=None, bpm=None, roots=None, sub=None):
         """The render's event timeline (its meta's `events`), for the MIDI
@@ -1665,6 +1777,7 @@ class SongPlayer:
         self.bpm = float(bpm) if bpm else None
         end = max((float(sp[1]) for sp in roots or ()), default=0.0)
         self._ev = drum_table(events, self.sr, style, bpm, roots, end or None, None, sub)
+        self.dec.tables = onset_tables(None, events, self.sr, self.STEMS)
 
     def load(self, path, play=True):
         self._gen += 1
@@ -1750,9 +1863,12 @@ class SongPlayer:
             a = i0 + self.lookahead
             table_hits(self._ev, a, min(self.n, a + bs), -a, self.hits)
         out = {}
+        self.dec.begin()
+        run = (i0, end - i0) if self.dec.on and self.has_stems and end > i0 else None
         for name, data in self.stems.items():
             blk = np.zeros((2, bs), np.float32)
-            blk[:, : end - i0] = data[:, i0:end]
+            dg = self.dec.gain(name, None, run, 0) if run is not None else None
+            blk[:, : end - i0] = data[:, i0:end] if dg is None else data[:, i0:end] * dg
             out[name] = blk
         self.pos = end
         if end >= self.n:
@@ -1773,7 +1889,12 @@ class LiveAudio:
         self.api = api                       # host API name, None = the best present
         self.mode = ""                       # how the devices were opened, for the status
         self.racks = {ch: Rack(self.sr) for ch in ALL_CHANNELS}   # live in, 4 stems, 7 voices
+        # the settings the GUI fills, this process's own copies by name (the
+        # GUI's process has others): the effects' (gacha_fx.FX_SET), the
+        # fragments' (gacha_frag.FRAGMENTS), the freeze's (gacha_freeze.FREEZE)
+        self.fx_set, self.frag_set, self.freeze_set = FX_SET, FRAGMENTS, FREEZE
         self.moves = None                    # auto fx moves (gacha_fx.Gestures), set_moves()
+        self._dec_moves = None               # ...those on a decay, read ahead of the players
         self.move_values = {}                # knob id -> a move's amount now, for the GUI's grid
         self._moved = set()                  # the racks with moves on them
         # auto fx m:c (set_mc_moves): the box's CCs and retrigs on the loop
@@ -1795,6 +1916,8 @@ class LiveAudio:
         self.stem_in = dict(self.on)         # each stem's own switch (the M button)...
         self.stem_solo = set()               # ...and the solos: the others out while any is
         self.song = SongPlayer(self.sr, self.on)
+        self.loop = LoopPlayer(self.sr)      # a file looped on the clock's bar (gacha_loop)
+        self.radio = RadioStream(self.sr)    # a station into the input's place (gacha_radio)
         # the drum voices: in or out, and soloed (then every other voice is
         # out); set through switch(), which lands them on the grid
         self.voice_on = {v: True for v in VOICES}
@@ -2053,12 +2176,15 @@ class LiveAudio:
         self.player.on = self.on
         self.player.gap = old_player.gap
         self.song = SongPlayer(sr, self.on)
+        self.loop = LoopPlayer(sr)                    # the window loads its loop again, at this rate
+        self.radio.set_sr(sr)                         # the station on: decoded again, at this rate
         self._limiter = Limiter(threshold_db=-1.0, release_ms=100.0)
         self.buffer_ms = 2000.0 * self.block / sr
         self.out_latency_ms = 1000.0 * self.block / sr
 
     def stop(self):
         self._stop.set()
+        self.radio.stop()                            # the station's ffmpeg goes with the stream
         self.show_rec_stop()                         # a recording running: its files closed
         st = getattr(self, "_cb_stream", None)
         if st is not None:                           # ASIO: same thread as start()
@@ -2355,8 +2481,12 @@ class LiveAudio:
     def set_moves(self, gestures=None, bars=8):
         """The playing section's auto fx moves (gacha_fx.Gestures rows,
         from the GUI's auto fx), run per block on the player's own loop
-        position; None or empty, no moves."""
+        position; None or empty, no moves. The moves on a decay knob are
+        kept apart as well: the players need them before they render the
+        block (_decay_values), the racks' after (_apply_moves)."""
         self.moves = Gestures(gestures, bars) if gestures else None
+        dec = [g for g in gestures or () if g[0].rsplit("_", 1)[-1] in AT_SOURCE]
+        self._dec_moves = Gestures(dec, bars) if dec else None
 
     def set_mc_moves(self, rows=None, bars=8, restore=(), on_swap=False):
         """Auto fx m:c (gacha_autofx.compile_mc): `rows` of (beat, order,
@@ -2501,17 +2631,27 @@ class LiveAudio:
             if self.move_values:
                 self.move_values = {}
             return
-        per = {}
+        per, shown = {}, {}
         for dest, v in (vals or {}).items():
             ch, key = dest[4:].split("_", 1)
-            if ch in self.racks:
+            if ch not in self.racks:
+                continue
+            if key == "decayrnd":                     # the players' too: the grid shows the
+                knob = float(self.racks[ch].amounts.get(key, 0.0))   # random in force
+                shown[dest] = round(max(knob, v), 3)
+                continue
+            if key in AT_SOURCE:                      # a decay: the players' (_decay_values);
+                knob = float(self.racks[ch].amounts.get(key, 1.0))   # the grid shows the
+                shown[dest] = round(knob * max(0.0, 1.0 - v), 3)     # decay in force
+            else:
                 per.setdefault(ch, {})[key] = v
+                shown[dest] = round(v, 3)
         for ch in self._moved - per.keys():
             self.racks[ch].moves = {}
         for ch, d in per.items():
             self.racks[ch].moves = d
         self._moved = set(per)
-        self.move_values = {f"afx_{ch}_{k}": round(v, 3) for ch, d in per.items() for k, v in d.items()}
+        self.move_values = shown
 
     CLK_EMA = 0.02                 # the clock's downbeat smoothing: ~50 blocks to settle
 
@@ -2569,6 +2709,64 @@ class LiveAudio:
             pl.stopped = False
             mo.stop()
 
+    def _decay_values(self):
+        """The racks' decay knobs for the players, the ones below 1 only:
+        the section's ({stem or voice: knob}; the drums rack's knob is every
+        voice's, a voice's own knob that voice's when it is shorter) and
+        the song's (its drums are one stem), then their decay randoms the
+        same way, the ones above 0 (a move on one raises it: the larger of
+        the knob and the move). An auto fx move on a decay
+        closes it by its amount (the knob times 1 - the move), read here
+        for the block about to be rendered, from the loop frame the player
+        starts it at (the bar's own grid under a break) to the one it ends
+        at, the less closed of the two: a block a move starts or ends in
+        is open, so the hit on the line a move ends on is whole from its
+        first frame at any block size (Decay gives a sample that starts in
+        such a block the new knob at once), and the one on the line it
+        starts on is cut a block later at the most."""
+        racks = self.racks
+        moves, g, pl = None, self._dec_moves, self.player
+        try:
+            if g is not None and pl.playing and pl.n and pl.bars:
+                f = pl._fill
+                at = pl.pos if f is None else f["end"] - (len(f["idx"]) - f["k"])
+                beat = pl.bars * 4.0 / pl.n
+                ends = g.active((at + self.block * pl.rate) * beat)
+                moves = {k: min(v, ends[k]) for k, v in g.active(at * beat).items() if k in ends}
+        except Exception:                             # never stop the sound over a move
+            self._dec_moves = None
+
+        def knob(ch):
+            d = float(racks[ch].amounts.get("decay", 1.0))
+            m = moves.get(f"afx_{ch}_decay") if moves else None
+            return d * max(0.0, 1.0 - m) if m else d
+
+        def rnd(ch):                                  # the knob, or a move on it when larger
+            r = float(racks[ch].amounts.get("decayrnd", 0.0))
+            m = moves.get(f"afx_{ch}_decayrnd") if moves else None
+            return max(r, m) if m else r
+        sec, song, rsec, rsong = {}, {}, {}, {}
+        for s in STEM_CHANNELS:
+            d = knob(s)
+            if d < DECAY_OFF:
+                song[s] = d
+                if s != "drums":
+                    sec[s] = d
+            r = rnd(s)                                # the decay random: the drums rack's is
+            if r > 0.0:                               # every voice's, a voice's own when it
+                rsong[s] = r                          # is higher
+                if s != "drums":
+                    rsec[s] = r
+        bus, rbus = song.get("drums", 1.0), rsong.get("drums", 0.0)
+        for v in VOICES:
+            d = min(bus, knob(v))
+            if d < DECAY_OFF:
+                sec[v] = d
+            r = max(rbus, rnd(v))
+            if r > 0.0:
+                rsec[v] = r
+        return sec, song, rsec, rsong
+
     def _tape_weight(self, ab):
         """The tape's gain under the pedal: equal power against the section,
         or 1 while hold_tape keeps its sound whole."""
@@ -2590,14 +2788,20 @@ class LiveAudio:
         return r
 
     def _dsp_block(self, x, now):
-        """One block (2, bs) in, one block out: analysis tap, the live rack,
-        sync delay (changed with a one-block crossfade), the section and the
-        song through the stem racks with F1-F4 gates, gain (ramped), limiter."""
+        """One block (2, bs) in, one block out: the radio into the input,
+        analysis tap, the live rack, sync delay (changed with a one-block
+        crossfade), the section and the song through the stem racks with
+        F1-F4 gates, the loop through its own, gain (ramped), limiter."""
         bs, sr, ramp = self.block, self.sr, self._ramp
+        pg = self._ping
+        # the radio (gacha_radio): added to the input before anything reads
+        # it, so it is the tape from here on (out of the round-trip test)
+        rb = self.radio.block(bs) if pg is None else None
+        if rb is not None:
+            x = x + rb
         self.in_peak = float(np.abs(x).max()) if x.size else 0.0
         mono = x.mean(axis=0).astype(np.float32, copy=False)
         dry = x.copy()
-        pg = self._ping
         if pg is not None and pg["state"] in ("sending", "listen"):   # the echo, dry input
             pg["buf"].append(dry)          # from the block after the burst's first one
             if len(pg["buf"]) * bs >= sr:                 # a second is plenty
@@ -2660,6 +2864,8 @@ class LiveAudio:
         self.player.lookahead = self.song.lookahead = L
         self.player.quant = self.quant
         self.player.out_lat = out_lat                 # a Link bar is placed as heard
+        pd, sd = self.player.dec, self.song.dec
+        pd.values, sd.values, pd.rand, sd.rand = self._decay_values()
         t_block = time.perf_counter()
         sec = self.player.block(bs, now, ramp)
         rz, fz = self.player.riser, self.freeze       # a riser break: the master freeze, driven
@@ -2753,7 +2959,7 @@ class LiveAudio:
             pad = None                                # the pads' hits: after the mute, not
             ps = self.pad_shots.get(v)                # under the pedal (a hit over the tape)
             if ps:
-                pad, ps = self.player._sum_clips(ps, bs)
+                pad, ps = self.player._sum_clips(ps, bs, None, self.player.dec.clip(v))
                 self.pad_shots[v] = ps
                 if drums_only and v != "sub":         # the box plays the kit: the note went
                     pad = None
@@ -2794,6 +3000,17 @@ class LiveAudio:
                 continue
             if cap is not None:
                 cap[4 + 2 * si:6 + 2 * si] = blk
+            y = y + blk
+        # the loop (gacha_loop): a file from the disk kept on the section's
+        # bar, or the live clock's with no section, through its own rack;
+        # not under A/B and no F key, its volume is its rack's
+        lp, rack = self.loop, self.racks[LOOP]
+        lp.decay = rack.amounts.get("decay", 1.0)
+        blk = lp.block(bs, now, out_lat, self.player, self.metro.anchor, self.metro.beat_s)
+        if blk is not None or not rack.idle:               # a tail rings on after a stop
+            blk = rack.process(np.zeros((2, bs), np.float32) if blk is None else blk)
+            if cap is not None:
+                cap[4 + 2 * len(STEM_CHANNELS):6 + 2 * len(STEM_CHANNELS)] = blk
             y = y + blk
         # the freeze (gacha_freeze): the whole mix held on the instant of the
         # press, the live mix crossfaded out under the cloud and back on the

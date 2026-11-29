@@ -6,9 +6,11 @@ Five channels: the live input through and the four generated stems (drums, layer
 chops, events; a section from the section engine and a generated song both
 come as these stems), plus one per drum voice of a section (VOICES: kick,
 snare, closed and open hat, ride, hat stutter, sub bass), summed into the
-drums channel after their racks, so the drums channel is the kit's bus.
-Each channel has eleven effects, a pan and a volume, every one a knob from 0
-to 1 (a MIDI CC 0..127 spread over it):
+drums channel after their racks, so the drums channel is the kit's bus,
+plus one for the looped file (LOOP: gacha_loop, a drum loop or a video's
+sound on the clock's bar).
+Each channel has a decay, eleven effects, a pan and a volume, every one a
+knob from 0 to 1 (a MIDI CC 0..127 spread over it); for the effects:
 
     0          bypassed, no CPU spent
     small      a little of the effect on top of the dry sound
@@ -22,6 +24,30 @@ equal-power law that narrows the stereo image towards the side it goes, so
 a stereo stem never loses one of its channels), before the volume, and an
 auto fx move on it wins over the knob while it is on (1/8 left, 1/8 right,
 back to the centre), where the effects take the larger of the two.
+
+The decay is the other knob that is no effect in the chain, and the one
+that rests at 1: how long each sample of the channel plays, a Model:Cycles
+track's decay. At 1 the samples are whole and nothing is done; below it
+every sample (a drum hit, a chop, a one-shot, a layer's loop coming round)
+closes over a time from its start, the longest setting (4 s) just under 1
+down to the shortest (10 ms) at 0, each step of the knob the same ratio.
+A rack only sees the mix of its channel, not where the samples start, so
+the players apply it where they read the stems (Decay below, gacha_audio's
+SectionPlayer and SongPlayer), before the rack: a delay or a reverb rings
+on after the cut. An auto fx move on a decay knob (auto fx drums on the
+voices, auto song's ride on the stems) closes it by its amount for as
+long as it is on: the decay in force is the knob's times (1 - the move).
+
+The decay random, the knob under it, is the decay left to chance, by
+hand: at 0 nothing, at 1 a lot. Every sample draws at its start whether
+it is picked (the knob is the share of the samples that are, none at 0,
+every one at 1) and how far its decay closes then (to between 0.6 of the
+decay knob and nothing: 360 ms down to the shortest with the decay at
+rest), and draws again each time the loop brings it round, so no two
+passes are the same and nothing ever changes inside a sample: it is in
+time because the samples are. The drums rack's knob is every voice's, a
+voice's own counts when it is higher; one-shots and pads fired by hand
+are left alone.
 
 Built on pedalboard plugins streamed block by block (`reset=False`) plus the
 engine's tanh saturator (gain-compensated, so drive gets denser, not louder)
@@ -45,13 +71,32 @@ FX_SETTINGS / FX_SET below, set from the GUI thread and read per block.
     rack.vol = 0.8
     y = rack.process(x)               # (2, bs) float32 in, same out; audio thread
 """
+import random
+from bisect import bisect_right
+
 import numpy as np
 from pedalboard import (Bitcrush, Chorus, Delay, LadderFilter, LowpassFilter,
                         Phaser, Reverb)
 
-# key, label, default, tooltip. Order = the chain order: filters first, then
-# the tone shapers, then the modulations, then time effects.
+# key, label, default, tooltip. Order = the chain order: the decay where the
+# samples are read, then filters first, then the tone shapers, then the
+# modulations, then time effects.
 AUDIO_FX = [
+    ("decay", "decay", 1.0, "How long each sample plays, a Model:Cycles track's decay: 1 the "
+                            "samples whole (off), below it every hit, chop, one-shot and "
+                            "layer loop closes over a time from its start, the longest "
+                            "setting (4 s) just under 1 down to the shortest (10 ms) at 0; "
+                            "before the effects, so a delay or a reverb rings on after the "
+                            "cut. The drums knob shortens every voice, a voice's own knob "
+                            "that voice further"),
+    ("decayrnd", "decay random", 0.0, "The decay left to chance, in time: 0 nothing; higher, "
+                                      "that share of the samples (every one at 1) is cut short "
+                                      "at random, each drawing at its start how short (from "
+                                      "0.6 of the decay knob down to the shortest, 10 ms) and "
+                                      "again each time the loop comes round, never inside a "
+                                      "sample. The drums knob is every voice's, a voice's own "
+                                      "counts when it is higher; one-shots and pads are left "
+                                      "alone"),
     ("highpass", "highpass", 0.0, "Ladder highpass sweeping up from 20 Hz to 8 kHz; "
                                   "thins the sound to a whisper at full"),
     ("lowpass", "lowpass", 0.0, "Ladder lowpass sweeping down from 20 kHz to 150 Hz, "
@@ -86,7 +131,10 @@ AUDIO_FX = [
                         "narrowing towards the side it goes"),
 ]
 BIPOLAR = {"pitch", "pan"}               # -1..1 knobs, off at 0 in the middle
-NOT_IN_CHAIN = {"pan"}                   # a knob of the rack applied after the effects
+AT_SOURCE = {"decay", "decayrnd"}        # knobs the players apply where the samples are read
+                                         # (Decay below), off at their default
+NOT_IN_CHAIN = {"pan"} | AT_SOURCE       # knobs of the rack that are no effect in its chain
+                                         # (the pan is applied after the effects)
 CHANNELS = ("live", "drums", "layers", "chops", "events")   # live = the input through
 STEM_CHANNELS = CHANNELS[1:]
 # the drum voices of a section, each a stem of its own with its own rack,
@@ -95,7 +143,9 @@ STEM_CHANNELS = CHANNELS[1:]
 VOICES = ("kick", "snare", "hihat", "ohat", "ride", "glitch", "sub")
 VOICE_LABELS = {"kick": "kick", "snare": "snare", "hihat": "closed hat", "ohat": "open hat",
                 "ride": "ride", "glitch": "hat stutter", "sub": "sub bass"}
-ALL_CHANNELS = CHANNELS + VOICES         # every rack there is
+LOOP = "loop"                            # the looped file's channel (gacha_loop): a rack of its
+                                         # own, no stem (not under A/B, no F key)
+ALL_CHANNELS = CHANNELS + VOICES + (LOOP,)   # every rack there is
 PITCH_DEAD = 0.04                        # |pitch| below this = off (knob centre)
 
 
@@ -264,9 +314,279 @@ FX_SETTINGS = [
      "how fast the highs die in the tail: 0 bright and metallic, 100 dark and soft"),
     ("rvb_width", "reverb", "width", "int", 0, 100, 100, " %",
      "the stereo spread of the tail: 0 mono, 100 wide"),
+    # the decay's, last in the table (the stock MIDI map gives the rows above their CCs)
+    ("dec_min", "decay", "shortest", "int", 1, 200, 10, " ms",
+     "how long a sample plays with the knob at 0: 10 ms a click of its attack, 50 a blip"),
+    ("dec_max", "decay", "longest", "dbl", 0.5, 30.0, 4.0, " s",
+     "how long a sample plays with the knob just under 1 (at 1 it is whole): the knob runs "
+     "from the shortest to this, each step the same ratio, so half way is 200 ms"),
+    ("dec_shape", "decay", "shape", "int", 0, 100, 50, " %",
+     "how the sample closes over that time: 0 a pluck, falling from the start; 50 a "
+     "straight fade; 100 a gate, held full and cut at the end"),
 ]
 FX_SET = {ident: (dict(lo)[default] if kind == "list" else float(default))
           for ident, _fx, _l, kind, lo, _hi, default, _s, _w in FX_SETTINGS}
+
+
+# ------------------------------------------------------------------- the decay
+
+DECAY_OFF = 0.999        # the knob at or above this: the samples whole, nothing done
+DECAY_REOPEN = 0.001     # s: the gain is back at 1 this long before the next sample starts
+DECAY_FAR = 1 << 40      # frames: no sample before / after, in a table that does not loop
+DECAY_RAND_OFF = 0.005   # the decay random under this: off
+DECAY_RAND_MIN = 0.4     # a sample the decay random picks closes by this share of the decay knob
+                         # at the least (so it is heard on a drum: 0.6 of a knob at rest is
+                         # 360 ms) and by all of it at the most (the shortest there is)
+
+
+def decay_time(d):
+    """Seconds a sample plays with the knob at `d` (0..1; a number, or an
+    array of them): the shortest setting at 0 to the longest at 1, each
+    step the same ratio."""
+    lo = max(0.001, float(FX_SET.get("dec_min", 10.0)) / 1000.0)
+    hi = max(lo, float(FX_SET.get("dec_max", 4.0)))
+    if isinstance(d, np.ndarray):
+        return lo * (hi / lo) ** np.clip(d, 0.0, 1.0)
+    return lo * (hi / lo) ** max(0.0, min(1.0, float(d)))
+
+
+def decay_env(age, until, d, sr):
+    """The gain of a sample `age` frames after its start (an array, any
+    shape) with the knob at `d`: 1 at the start, 0 from decay_time(d) on,
+    the fall between them the shape setting's (a power of the time left:
+    4 a pluck, 1 a straight fade, 1/4 a gate). `until`, the frames to the
+    next sample's start (the same shape, or None for a sample alone),
+    brings the gain back to 1 over the last DECAY_REOPEN before it, so the
+    next attack is whole and nothing steps. `d` may be an array, the knob
+    frame by frame (each sample its own: the decay random); a frame whose
+    knob is at 1 is whole."""
+    each = isinstance(d, np.ndarray)
+    if each:
+        g = np.maximum(1.0 - age / np.maximum(decay_time(d) * sr, 1.0), 0.0)
+    else:
+        T = max(1.0, decay_time(d) * sr)
+        g = np.maximum(1.0 - age * (1.0 / T), 0.0)        # the ages are never negative
+    c = 4.0 ** ((50.0 - max(0.0, min(100.0, float(FX_SET.get("dec_shape", 50.0))))) / 50.0)
+    if c != 1.0:
+        g = g ** c
+    if until is not None:
+        a = max(1.0, DECAY_REOPEN * sr)
+        if until.min() < a:                               # a start close ahead (few blocks have one)
+            g += (1.0 - g) * np.maximum(1.0 - until * (1.0 / a), 0.0)
+    if each:
+        g = np.where(d >= DECAY_OFF, 1.0, g)
+    return g.astype(np.float32)
+
+
+class Onsets:
+    """Where a stem's samples start, as Decay reads it: for the frames from
+    one start up to the next, `lo` that start and `hi` the next, row by row
+    (arrays, and the same as lists for a lookup of one frame). And each
+    row's draw for the decay random: `c`, under the knob the sample is
+    picked, and `u`, how far its decay closes then; `wrap` is the row of a
+    loop's last sample, whose ringing round the loop's end is row 0 (the
+    two rows one sample, one draw), None in a table that does not loop;
+    `last` the row the plain read was in when it was last asked."""
+    __slots__ = ("lo", "hi", "lol", "hil", "c", "u", "wrap", "last")
+
+    def __init__(self, starts, loop=False):
+        self.lo = np.ascontiguousarray(starts[:-1], np.int64)
+        self.hi = np.ascontiguousarray(starts[1:], np.int64)
+        self.lol, self.hil = self.lo.tolist(), self.hi.tolist()
+        k = len(self.lol)
+        self.c = np.random.random(k)
+        self.u = DECAY_RAND_MIN + (1.0 - DECAY_RAND_MIN) * np.random.random(k)
+        self.wrap = k - 1 if loop else None
+        if loop:
+            self.c[0], self.u[0] = self.c[k - 1], self.u[k - 1]
+        self.last = None
+
+
+def onset_table(frames, n=None):
+    """Sample starts (frames, any order) as the table Decay reads (Onsets):
+    sorted, each once, with a start before the first and one after the
+    last, the loop's own round its ends (`n`, its length), or none at all
+    (a song); None when there is no start."""
+    a = np.asarray(list(frames), np.int64)
+    if not a.size:
+        return None
+    if n:
+        a = np.unique(a % int(n))
+        return Onsets(np.concatenate([[a[-1] - int(n)], a, [a[0] + int(n)]]), loop=True)
+    a = np.unique(a)
+    return Onsets(np.concatenate([[-DECAY_FAR], a, [DECAY_FAR]]))
+
+
+class Decay:
+    """The decay knobs of a player's stems, applied where the stems are
+    read. `values` ({stem: knob}, a stem left out is at 1) is set per block
+    by LiveAudio from the racks, `tables` ({stem: onset_table}) by the
+    player from what it plays. begin() once per block, then gain(stem,
+    frames) for the frames read (loop frames, any shape: the gain follows
+    what is read, so a repeated or reversed slice carries its own decay)
+    and clip(stem) for a one-shot; a knob that moved is ramped over the
+    block, as the racks do. None wherever nothing is to be done. The
+    plain read, a run of frames in a row (`run`), is the cheap one: with
+    no start inside it the gain is one sample's envelope, and nothing at
+    all once that sample has closed (0.0, most blocks of a short decay).
+
+    The decay random (`rand`, {stem: knob}, set per block like `values`):
+    each sample has a draw (Onsets.c, .u), picked when c is under the
+    knob, its decay then the knob's times (1 - u). A draw is made again
+    when a forward read of the loop enters the sample (`fresh`: the
+    player's own read, a stretch's grain from its new half on, a song),
+    so each pass is another; a repeat, a break's slices, the fragments
+    read the draws as they are."""
+
+    def __init__(self, sr):
+        self.sr = int(sr)
+        self._reopen = max(1.0, DECAY_REOPEN * self.sr)
+        self._ar = np.arange(4096)        # frames into a run
+        self.values = {}                  # stem -> knob 0..1, set by LiveAudio per block
+        self.rand = {}                    # stem -> its decay random knob, the same way
+        self.tables = {}                  # stem -> its samples' starts (onset_table)
+        self._now = {}                    # stem -> (knob, random) reached, while either is on
+        self._blk = {}                    # stem -> (knob at the block's start, at its end,
+                                          #          random at its start, at its end)
+
+    def begin(self):
+        """Once per block, before the reads: the stems the decay or its
+        random is on for, or still on its way off."""
+        vals, rnd, now = self.values, self.rand, self._now
+        if not vals and not rnd and not now:
+            if self._blk:
+                self._blk = {}
+            return
+        blk = {}
+        for name in set(vals) | set(rnd) | set(now):
+            d = float(vals.get(name, 1.0))
+            d = 1.0 if d >= DECAY_OFF else max(0.0, d)
+            r = min(1.0, float(rnd.get(name, 0.0)))
+            r = r if r >= DECAY_RAND_OFF else 0.0
+            d0, r0 = now.get(name, (1.0, 0.0))
+            if d < 1.0 or r > 0.0 or d0 < 1.0 or r0 > 0.0:
+                blk[name] = (d0, d, r0, r)
+        self._blk = blk
+        self._now = {name: (d, r) for name, (_d0, d, _r0, r) in blk.items() if d < 1.0 or r > 0.0}
+
+    @property
+    def on(self):
+        return bool(self._blk)
+
+    @staticmethod
+    def _knob(t, j, d, r):
+        """The decay of the samples in rows `j` (a row, or an array of
+        them) of table `t` with the knob at `d` and the random at `r`: the
+        knob, closed by its depth for a sample the random picked."""
+        if r <= 0.0 or t is None:
+            return d
+        if isinstance(j, np.ndarray):
+            return np.where(t.c[j] < r, d * (1.0 - t.u[j]), d)
+        return d * (1.0 - float(t.u[j])) if t.c[j] < r else d
+
+    @staticmethod
+    def _draw(t, j):
+        """Row `j` of `t` draws anew (the decay random): the loop's last
+        sample for its ringing round the loop's end too, which never draws
+        of its own."""
+        if t.wrap is not None and j == 0:
+            return
+        t.c[j] = random.random()
+        t.u[j] = DECAY_RAND_MIN + (1.0 - DECAY_RAND_MIN) * random.random()
+        if j == t.wrap:
+            t.c[0], t.u[0] = t.c[j], t.u[j]
+
+    def _cross(self, t, j, k0):
+        """The rows `j` of a forward read's frames: every sample it enters
+        from frame `k0` on draws anew (k0 0: from where the read before it
+        left off, `t.last`)."""
+        if k0 <= 0:
+            ref, seq = t.last, j
+            t.last = int(j[-1])
+        elif k0 < len(j):
+            ref, seq = int(j[k0 - 1]), j[k0:]
+        else:
+            return
+        first = int(seq[0])
+        if first != ref:
+            self._draw(t, first)
+        if first != int(seq[-1]):
+            for row in seq[1:][seq[1:] != seq[:-1]].tolist():
+                self._draw(t, row)
+
+    def _one(self, age, until, d, r, t, j):
+        dj = self._knob(t, j, d, r)
+        if isinstance(dj, np.ndarray):
+            return decay_env(age, until, dj, self.sr)
+        return decay_env(age, until, dj, self.sr) if dj < DECAY_OFF else 1.0
+
+    def _env(self, age, until, st, m, t=None, j=None):
+        d0, d1, r0, r1 = st
+        g = self._one(age, until, d1, r1, t, j)
+        if d0 != d1 or r0 != r1:          # a knob moved: across the frames asked for; a
+            # sample that starts inside them was never heard under the old
+            # knob and takes the new one from its first frame (the hit on the
+            # line a move ends on is whole, the one a move starts on is cut)
+            g0 = self._one(age, until, d0, r0, t, j)
+            mix = g0 + (g - g0) * np.linspace(0.0, 1.0, m, dtype=np.float32)
+            g = np.where(age <= np.arange(m), g, mix).astype(np.float32, copy=False)
+        return g
+
+    def gain(self, name, idx, run=None, fresh=None):
+        """The gain for stem `name` read at frames `idx` (ints inside the
+        table's span), or None: nothing to do (the knobs at rest, no start
+        known, a sample left whole). `run`: (first frame, count) when the
+        frames are that many in a row (`idx` may then be None); the answer
+        is the same, sooner. `fresh`: the frames are a forward read of new
+        ground from that one on (0: the whole read, going on from the one
+        before), so the samples it enters draw anew for the decay random;
+        None: any other read, the draws as they are."""
+        st = self._blk.get(name)
+        t = self.tables.get(name) if st is not None else None
+        if t is None:
+            return None
+        d0, d1, r0, r1 = st
+        rnd = r0 > 0.0 or r1 > 0.0
+        if not rnd:
+            fresh = None
+        if run is not None:
+            i0, m = run
+            if m > len(self._ar):
+                self._ar = np.arange(2 * m)
+            ar = self._ar[:m]
+            j = bisect_right(t.hil, i0)
+            ahead = t.hil[j] - (i0 + m - 1)            # the next start, from the run's last frame
+            if ahead > 0:                              # no start inside: one sample
+                if fresh is not None:                  # ...entered at the run's first frame?
+                    if j != t.last:
+                        self._draw(t, j)
+                    t.last = j
+                    fresh = None
+                if d0 == d1 and r0 == r1:              # the knobs at rest
+                    dj = self._knob(t, j, d1, r1)
+                    if dj >= DECAY_OFF:
+                        return None                    # that sample is whole
+                    age0 = i0 - t.lol[j]
+                    near = ahead < self._reopen
+                    if not near and age0 >= decay_time(dj) * self.sr:
+                        return 0.0                     # that sample has closed
+                    return decay_env(age0 + ar, (t.hil[j] - i0) - ar if near else None,
+                                     dj, self.sr)
+            if idx is None:
+                idx = i0 + ar
+        j = np.searchsorted(t.hi, idx, "right")
+        if fresh is not None:
+            self._cross(t, j, fresh)
+        return self._env(idx - t.lo[j], t.hi[j] - idx, st, idx.shape[-1], t if rnd else None, j)
+
+    def clip(self, name):
+        """For a one-shot into stem `name`: f(played, m) -> the gain of its
+        next m frames, `played` frames in; None with the knob at 1 (the
+        decay random leaves what is fired by hand alone)."""
+        st = self._blk.get(name)
+        if st is None or (st[0] >= 1.0 and st[1] >= 1.0):
+            return None
+        return lambda played, m: self._env(played + np.arange(m), None, st, m)
 
 
 class ReverseDelay:
@@ -350,7 +670,8 @@ class Rack:
                                                               # set by the audio thread per block
         self.vol = 1.0                                        # 0..1, unity at 1
         self.beat_s = 0.5                                     # delay time base
-        self._now = dict(self.amounts)                        # ramp state
+        self._now = {k: v for k, v in self.amounts.items()    # ramp state (the decay is the
+                     if k not in AT_SOURCE}                   # players': Decay)
         self._vol_now = 1.0
         self._plug = {}                                       # lazily built plugins
         self._fifo = {}                                       # key -> (2, n) pending output
@@ -359,8 +680,10 @@ class Rack:
     @property
     def idle(self):
         """No effect on and none fading out: zeros in would be zeros out,
-        so a silent channel can skip the rack."""
-        return not any(self._now.values()) and not any(self.amounts.values()) \
+        so a silent channel can skip the rack (the decay, at rest at 1 and
+        applied before the rack, is none of its business)."""
+        return not any(self._now.values()) \
+            and not any(v for k, v in self.amounts.items() if k not in AT_SOURCE) \
             and not any(self.moves.values())
 
     # ---- plugins, built on first use ----

@@ -30,6 +30,16 @@ off, never in one the player turned on, and takes its own back before
 the next section. Every LFO is locked to the live clock's bar, and the
 racks' delays follow the beat, so what auto fx sets lands in time.
 
+The drum voices' racks (the second tick, auto fx drums) have their decay
+in the three tables too (gacha_fx: how long each hit plays, a knob that
+rests at 1): the hats held tight for minimal, an LFO closing them over the
+bar, the snare choked for a 16th, the kick shortening over the last bar
+(the decay section below), and for the styles that live on irregular
+hits their decay random as moves (the hats and the stutter cut short at
+random for glitch, idm and footwork; the knob itself is never written).
+The stems' decays are no part of this: they are the player's and auto
+song's.
+
     plan("drone", random.Random(seed))   # {("layers", "reverb"): 0.52, ("chops", "reverse"): 0.41}
     plan_lfos("acid", rng)               # [{"dest": "afx_chops_lowpass", "shape": "saw down", ...}]
 """
@@ -209,7 +219,8 @@ def describe(p, lfos=()):
     LFO chops pitch random step 1/16 ±0.6'."""
     knobs = ", ".join(f"{stem} {knob} {v:.2f}" for (stem, knob), v in sorted(p.items()))
     moves = ", ".join(f"LFO {l['dest'][4:].replace('_', ' ')} {l['shape']} {l['rate']} "
-                      f"{'+' if l['unipolar'] else '±'}{l['depth']:g}" for l in lfos)
+                      + (f"{l['depth']:+g}" if l['unipolar'] else f"±{abs(l['depth']):g}")
+                      for l in lfos)
     return "; ".join(x for x in (knobs, moves) if x) or "nothing"
 
 
@@ -783,9 +794,210 @@ AUTO_GESTURES_VOICES_EXTRA = {
     "jazz": (seq("snare", "pan", ((-0.3, -0.15),), 1.0, 0.3, grid=2.0, count=(1, 2)),),
 }
 
+# ---------------------------------------------------------------- the voices' decay
+# The decay of the drum voices' racks (gacha_fx: how long each hit plays,
+# a knob that rests at 1, the hits whole; 0.5 is 200 ms, 0.3 60 ms, 0.15
+# 25 ms, 0 the shortest setting, 10 ms), auto fx drums' fourth colour next
+# to the effects, the LFOs and the pan: the kit made tight or left to ring
+# for the style, hit by hit. A kick or a snare is 120 to 300 ms long as
+# carved, a closed hat 30 to 70, an open one 150 to 450, the ride up to a
+# second, a sub note two: the numbers below bite under those.
+#
+# Held (*_DECAY, a knob value as in AUTO_FX_VOICES): the closed hats down
+# to a tick for minimal, the whole kit short for electro, the kick and the
+# sub staccato for jersey and footwork; a style that wants its hits whole
+# (dub, drone, jazz, ambient, halftime) has no row and the knob stays at 1.
+#
+# LFOs: always from the knob downward (unipolar, a negative depth), so one
+# bites whether the knob is held short or rests at 1: the hats closing and
+# opening over the bar, a random length per 16th for glitch. The closed
+# hats and the stutter are so short that a decay bites on them under 0.3
+# only: their LFOs go all the way down and their moves close to 0.15 or
+# less, and of a ramp on them the end that is heard is the closed one.
+#
+# Moves: on a decay a move's amount is how far it closes, not a level: the
+# decay in force is the knob's times (1 - the amount), so 0.7 on a knob at
+# rest is a decay of 0.3 (60 ms) for as long as the move is on, "in"
+# closes over its length, "out" starts closed and opens. The snare choked
+# for a beat, a 16th-long choke of the hats every 5 or 7 16ths, the kick
+# shortening to a click over the last bar and whole again on the one. The
+# audio engine reads them for the block it is about to render, so the hit
+# on a move's first line is cut and the one on its last line is whole.
+AUTO_FX_VOICES_DECAY = {
+    "four-floor": (("hihat", "decay", (0.15, 0.3), 0.5),),
+    "breakbeat": (("snare", "decay", (0.4, 0.55), 0.4),),
+    "boom-bap": (("hihat", "decay", (0.15, 0.3), 0.4),),
+    "dnb": (("hihat", "decay", (0.12, 0.25), 0.5), ("snare", "decay", (0.4, 0.55), 0.4)),
+    "minimal": (("hihat", "decay", (0.1, 0.22), 0.7), ("kick", "decay", (0.35, 0.5), 0.6),
+                ("snare", "decay", (0.3, 0.45), 0.5)),
+    "ukg": (("kick", "decay", (0.35, 0.5), 0.5), ("sub", "decay", (0.5, 0.65), 0.5),
+            ("hihat", "decay", (0.15, 0.3), 0.5)),
+    "dembow": (("snare", "decay", (0.35, 0.5), 0.5),),
+    "one-drop": (("hihat", "decay", (0.15, 0.3), 0.4),),
+    "footwork": (("kick", "decay", (0.3, 0.45), 0.6), ("snare", "decay", (0.3, 0.45), 0.5),
+                 ("sub", "decay", (0.45, 0.6), 0.5)),
+    "clave": (("snare", "decay", (0.3, 0.45), 0.6),),
+    "idm": (("glitch", "decay", (0.05, 0.25), 0.6), ("snare", "decay", (0.25, 0.5), 0.5)),
+    "hypnotic": (("hihat", "decay", (0.12, 0.25), 0.6),),
+    "glitch": (("glitch", "decay", (0.0, 0.2), 0.7), ("snare", "decay", (0.2, 0.4), 0.5),
+               ("kick", "decay", (0.3, 0.5), 0.4)),
+    "polyrhythm": (("snare", "decay", (0.3, 0.45), 0.5), ("hihat", "decay", (0.12, 0.25), 0.5)),
+    "electro": (("kick", "decay", (0.35, 0.5), 0.6), ("snare", "decay", (0.3, 0.45), 0.6),
+                ("hihat", "decay", (0.1, 0.22), 0.6)),
+    "acid": (("hihat", "decay", (0.12, 0.25), 0.5),),
+    "jungle": (("snare", "decay", (0.4, 0.55), 0.3),),
+    "gabber": (("hihat", "decay", (0.1, 0.22), 0.5),),
+    "jersey": (("kick", "decay", (0.3, 0.45), 0.6), ("sub", "decay", (0.45, 0.6), 0.5)),
+    "gqom": (("kick", "decay", (0.4, 0.55), 0.4), ("ride", "decay", (0.4, 0.55), 0.4)),
+    "amapiano": (("hihat", "decay", (0.15, 0.3), 0.5), ("snare", "decay", (0.3, 0.45), 0.4)),
+    "industrial": (("snare", "decay", (0.25, 0.4), 0.5), ("kick", "decay", (0.35, 0.5), 0.4)),
+    "bruk": (("hihat", "decay", (0.15, 0.3), 0.5), ("snare", "decay", (0.35, 0.5), 0.4)),
+    "motorik": (("hihat", "decay", (0.15, 0.3), 0.6), ("snare", "decay", (0.35, 0.5), 0.4)),
+    "afrobeat": (("hihat", "decay", (0.15, 0.3), 0.5),),
+    "cumbia": (("hihat", "decay", (0.15, 0.3), 0.5),),
+}
+
+AUTO_LFO_VOICES_DECAY = {
+    "four-floor": (("ohat", "decay", "sine", "2 bars", -0.6, True, 0.4),),
+    "dnb": (("hihat", "decay", "random step", "1/8", -1.0, True, 0.4),),
+    "minimal": (("hihat", "decay", "triangle", "1 bar", -0.95, True, 0.5),),
+    "footwork": (("hihat", "decay", "random step", "1/8", -1.0, True, 0.5),),
+    "idm": (("snare", "decay", "random step", "1/8", -0.7, True, 0.6),
+            ("hihat", "decay", "random step", "1/16", -1.0, True, 0.5)),
+    "hypnotic": (("hihat", "decay", "sine", "4 bars", -0.95, True, 0.6),
+                 ("ride", "decay", "sine", "8 bars", -0.5, True, 0.4)),
+    "glitch": (("glitch", "decay", "random step", "1/16", -1.0, True, 0.7),
+               ("kick", "decay", "random step", "1/4", -0.65, True, 0.4)),
+    "dub": (("hihat", "decay", "sine", "2 bars", -0.95, True, 0.4),),
+    "polyrhythm": (("hihat", "decay", "triangle", "1/2", -0.95, True, 0.5),),
+    "electro": (("hihat", "decay", "square", "1/4", -1.0, True, 0.4),),
+    "acid": (("hihat", "decay", "saw down", "1/2", -0.95, True, 0.5),),
+    "jungle": (("hihat", "decay", "random step", "1/8", -1.0, True, 0.4),),
+    "gqom": (("ride", "decay", "sine", "4 bars", -0.6, True, 0.4),),
+    "industrial": (("snare", "decay", "square", "1/2", -0.65, True, 0.4),),
+    "motorik": (("hihat", "decay", "sine", "8 bars", -0.95, True, 0.5),),
+}
+
+AUTO_GESTURES_VOICES_DECAY = {
+    "four-floor": (ramp("hihat", "decay", (0.85, 1.0), "last4", "out", 0.5),
+                   onbar("ohat", "decay", (0.6, 0.8), 1.0, "even", 3, 0.4)),
+    "breakbeat": (throw("snare", "decay", (0.6, 0.85), 0.5, 0.5, (2, 4), 0.5),),
+    "boom-bap": (onbar("kick", "decay", (0.5, 0.7), 4.0, "last", 0, 0.4),),
+    "halftime": (ramp("sub", "decay", (0.4, 0.6), "last2", "in", 0.5),
+                 throw("snare", "decay", (0.6, 0.8), 2.0, 2.0, (1, 2), 0.4)),
+    "dnb": (throw("snare", "decay", (0.6, 0.85), 0.5, 0.5, (2, 4), 0.5),
+            ramp("hihat", "decay", (0.85, 1.0), "last2", "in", 0.4)),
+    "minimal": (count("hihat", "decay", (0.85, 1.0), (3, 5), "all", 0.6),
+                throw("kick", "decay", (0.5, 0.7), 4.0, 4.0, (1, 2), 0.4)),
+    "ukg": (throw("sub", "decay", (0.4, 0.6), 1.0, 1.0, (1, 3), 0.5),
+            throw("hihat", "decay", (0.85, 1.0), 0.5, 0.25, (2, 4), 0.5)),
+    "dembow": (onbar("snare", "decay", (0.6, 0.8), 1.0, "even", 1, 0.5),),
+    "one-drop": (onbar("kick", "decay", (0.5, 0.7), 1.0, "odd", 2, 0.4),),
+    "footwork": (throw("kick", "decay", (0.6, 0.85), 0.5, 0.25, (3, 6), 0.6),
+                 throw("snare", "decay", (0.7, 0.9), 0.25, 0.25, (3, 6), 0.5)),
+    "clave": (count("snare", "decay", (0.6, 0.8), (3, 5), "last4", 0.4),),
+    "idm": (throw("snare", "decay", (0.7, 0.95), 0.25, 0.25, (4, 8), 0.7),
+            throw("kick", "decay", (0.6, 0.9), 0.5, 0.25, (2, 5), 0.6),
+            throw("ohat", "decay", (0.7, 0.9), 0.5, 0.5, (1, 3), 0.5)),
+    "hypnotic": (count("hihat", "decay", (0.85, 1.0), (5, 7), "all", 0.6),
+                 ramp("kick", "decay", (0.4, 0.6), "last4", "in", 0.4)),
+    "drone": (ramp("kick", "decay", (0.4, 0.6), "last2", "in", 0.3),),
+    "glitch": (throw("snare", "decay", (0.8, 1.0), 0.25, 0.25, (4, 8), 0.8),
+               throw("kick", "decay", (0.7, 0.95), 0.25, 0.25, (3, 6), 0.7),
+               throw("glitch", "decay", (0.85, 1.0), 0.5, 0.25, (2, 4), 0.6),
+               throw("sub", "decay", (0.7, 0.9), 0.5, 0.5, (1, 3), 0.4)),
+    "dub": (onbar("kick", "decay", (0.5, 0.7), 4.0, "last", 0, 0.4),),
+    "polyrhythm": (count("hihat", "decay", (0.85, 1.0), (3, 5, 7), "all", 0.7),
+                   count("snare", "decay", (0.6, 0.8), (5, 7), "last4", 0.5)),
+    "electro": (onbar("snare", "decay", (0.6, 0.8), 1.0, "even", 1, 0.5),
+                throw("kick", "decay", (0.5, 0.7), 1.0, 1.0, (1, 3), 0.4)),
+    "acid": (ramp("hihat", "decay", (0.85, 1.0), "last2", "out", 0.5),
+             ramp("kick", "decay", (0.5, 0.7), "last", "in", 0.5)),
+    "jungle": (throw("snare", "decay", (0.6, 0.85), 0.5, 0.25, (2, 5), 0.6),
+               throw("kick", "decay", (0.5, 0.8), 0.5, 0.5, (1, 3), 0.4)),
+    "gabber": (ramp("kick", "decay", (0.6, 0.85), "last", "in", 0.6),
+               throw("kick", "decay", (0.7, 0.9), 0.5, 0.5, (2, 4), 0.4)),
+    "jersey": (throw("kick", "decay", (0.6, 0.85), 0.5, 0.25, (2, 5), 0.6),
+               onbar("snare", "decay", (0.6, 0.8), 1.0, "last", 3, 0.4)),
+    "gqom": (ramp("kick", "decay", (0.5, 0.7), "last2", "in", 0.5),
+             throw("ride", "decay", (0.5, 0.7), 1.0, 1.0, (1, 3), 0.4)),
+    "amapiano": (throw("hihat", "decay", (0.85, 1.0), 1.0, 1.0, (1, 3), 0.4),),
+    "jazz": (throw("ride", "decay", (0.4, 0.6), 2.0, 2.0, (1, 2), 0.3),),
+    "industrial": (throw("snare", "decay", (0.7, 0.95), 0.5, 0.5, (2, 5), 0.7),
+                   onbar("kick", "decay", (0.6, 0.8), 4.0, "last", 0, 0.5)),
+    "bruk": (throw("snare", "decay", (0.6, 0.8), 0.5, 0.5, (1, 3), 0.5),),
+    "motorik": (ramp("hihat", "decay", (0.85, 1.0), "last4", "in", 0.4),),
+    "afrobeat": (throw("hihat", "decay", (0.85, 1.0), 1.0, 1.0, (1, 3), 0.4),),
+    "cumbia": (throw("hihat", "decay", (0.85, 1.0), 1.0, 1.0, (1, 3), 0.4),),
+}
+
+# The decay random of the voices' racks (gacha_fx: the share of a voice's hits
+# cut short at random lengths, each drawing at its start and again every
+# pass), for the drum styles that live on irregular hits: held over the
+# whole loop on the hats and the stutter for glitch, idm and footwork,
+# lighter on the hats for the breaks and the machine styles, on the snare
+# where it may stumble, the kick for glitch and idm only and only a little
+# (a kick cut at random takes the floor away), never the sub. A style built
+# on a steady kit has no row and gets none: dub, one-drop, jazz, ambient,
+# drone, motorik, clave, cumbia, dembow, gabber. These are moves, never
+# settings: the knob is the player's own hand and is not written; the
+# random in force is the larger of the knob and the move ("hold": that
+# share for the span; "in": rising to it).
+AUTO_GESTURES_VOICES_RANDOM = {
+    "glitch": (ramp("glitch", "decayrnd", (0.5, 0.9), "all", "hold", 0.8),
+               ramp("hihat", "decayrnd", (0.4, 0.8), "all", "hold", 0.7),
+               ramp("snare", "decayrnd", (0.3, 0.6), "all", "hold", 0.6),
+               ramp("kick", "decayrnd", (0.15, 0.35), "all", "hold", 0.4)),
+    "idm": (ramp("hihat", "decayrnd", (0.4, 0.8), "all", "hold", 0.7),
+            ramp("glitch", "decayrnd", (0.5, 0.9), "all", "hold", 0.7),
+            ramp("snare", "decayrnd", (0.25, 0.5), "all", "hold", 0.5),
+            ramp("kick", "decayrnd", (0.1, 0.3), "last4", "hold", 0.3)),
+    "footwork": (ramp("hihat", "decayrnd", (0.3, 0.6), "all", "hold", 0.6),
+                 ramp("snare", "decayrnd", (0.2, 0.45), "all", "hold", 0.5)),
+    "jungle": (ramp("hihat", "decayrnd", (0.25, 0.5), "all", "hold", 0.5),
+               ramp("snare", "decayrnd", (0.15, 0.35), "all", "hold", 0.4)),
+    "dnb": (ramp("hihat", "decayrnd", (0.25, 0.5), "all", "hold", 0.5),
+            ramp("snare", "decayrnd", (0.15, 0.3), "last4", "hold", 0.3)),
+    "breakbeat": (ramp("hihat", "decayrnd", (0.25, 0.5), "all", "hold", 0.5),
+                  ramp("snare", "decayrnd", (0.15, 0.3), "all", "hold", 0.3)),
+    "industrial": (ramp("snare", "decayrnd", (0.3, 0.6), "all", "hold", 0.5),
+                   ramp("hihat", "decayrnd", (0.3, 0.6), "all", "hold", 0.5)),
+    "minimal": (ramp("hihat", "decayrnd", (0.25, 0.5), "all", "hold", 0.6),),
+    "hypnotic": (ramp("hihat", "decayrnd", (0.2, 0.45), "all", "hold", 0.5),
+                 ramp("ride", "decayrnd", (0.2, 0.4), "all", "hold", 0.3)),
+    "acid": (ramp("ohat", "decayrnd", (0.3, 0.6), "all", "hold", 0.5),
+             ramp("hihat", "decayrnd", (0.3, 0.6), "last4", "in", 0.4)),
+    "halftime": (ramp("hihat", "decayrnd", (0.25, 0.5), "all", "hold", 0.5),),
+    "polyrhythm": (ramp("hihat", "decayrnd", (0.2, 0.45), "all", "hold", 0.5),),
+    "ukg": (ramp("hihat", "decayrnd", (0.2, 0.45), "all", "hold", 0.5),),
+    "jersey": (ramp("hihat", "decayrnd", (0.2, 0.45), "all", "hold", 0.4),),
+    "electro": (ramp("hihat", "decayrnd", (0.2, 0.4), "all", "hold", 0.4),),
+    "bruk": (ramp("hihat", "decayrnd", (0.2, 0.45), "all", "hold", 0.4),),
+    "amapiano": (ramp("hihat", "decayrnd", (0.2, 0.4), "all", "hold", 0.4),),
+    "boom-bap": (ramp("hihat", "decayrnd", (0.15, 0.35), "all", "hold", 0.4),),
+    "four-floor": (ramp("ohat", "decayrnd", (0.25, 0.5), "all", "hold", 0.4),),
+    "gqom": (ramp("ride", "decayrnd", (0.2, 0.45), "all", "hold", 0.4),),
+    "afrobeat": (ramp("hihat", "decayrnd", (0.15, 0.35), "all", "hold", 0.3),),
+}
+
+# every style's, at low odds, after the pan's
+GENERIC_LFO_VOICES += (
+    ("hihat", "decay", "sine", "2 bars", -0.95, True, 0.2),
+    ("ohat", "decay", "random smooth", "4 bars", -0.5, True, 0.2),
+)
+GENERIC_GESTURES_VOICES += (
+    ramp("kick", "decay", (0.5, 0.75), "last", "in", 0.25),
+    ramp("sub", "decay", (0.4, 0.6), "last", "in", 0.25),
+    throw("snare", "decay", (0.6, 0.8), 1.0, 1.0, (1, 2), 0.25),
+)
+
 for _table, _extra in ((AUTO_LFO, AUTO_LFO_EXTRA), (AUTO_LFO_VOICES, AUTO_LFO_VOICES_EXTRA),
                        (AUTO_GESTURES, AUTO_GESTURES_EXTRA),
-                       (AUTO_GESTURES_VOICES, AUTO_GESTURES_VOICES_EXTRA)):
+                       (AUTO_GESTURES_VOICES, AUTO_GESTURES_VOICES_EXTRA),
+                       (AUTO_FX_VOICES, AUTO_FX_VOICES_DECAY),
+                       (AUTO_LFO_VOICES, AUTO_LFO_VOICES_DECAY),
+                       (AUTO_GESTURES_VOICES, AUTO_GESTURES_VOICES_DECAY),
+                       (AUTO_GESTURES_VOICES, AUTO_GESTURES_VOICES_RANDOM)):
     for _s, _rows in _extra.items():
         _table[_s] = tuple(_table.get(_s, ())) + tuple(_rows)
 GENERIC = {id(AUTO_LFO): GENERIC_LFO, id(AUTO_LFO_VOICES): GENERIC_LFO_VOICES,
