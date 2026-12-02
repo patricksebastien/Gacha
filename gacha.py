@@ -3,7 +3,7 @@
 gacha.py — Qt front-end for the gacha_engine.py render engine.
 
 Left side: all generation parameters in tabs (Perform / Drums / ... / Settings /
-Sections, the layers & effects on the same page / Video / Audio FX / Video FX /
+Sections, the layers & effects on the same page / Video / AudioFX / VideoFX /
 Controls) and the live render log in a tab of its own.
 Right side: the sample library (samples/, one subfolder per set, with
 checkboxes picking what a render may use), the video library (videos/,
@@ -32,7 +32,8 @@ import soundfile as sf
 
 from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QSize, Qt, QRectF, QSettings,
                             QThread, QTimer, QUrl, Signal)
-from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QFont, QIcon, QImage, QKeySequence,
+from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QEventPoint, QFont, QIcon, QImage,
+                           QKeySequence,
                            QPainter, QPalette, QPen, QPixmap, QPolygonF,
                            QRegularExpressionValidator, QShortcut)
 from PySide6.QtCore import QRegularExpression
@@ -45,9 +46,9 @@ from PySide6.QtWidgets import (
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
     QSlider, QSpinBox,
     QStyle,
-    QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTextBrowser, QTreeWidget,
+    QScrollArea, QSizePolicy, QSplitter, QTabWidget, QTextBrowser, QToolButton, QTreeWidget,
     QTreeWidgetItem, QVBoxLayout,
-    QWidget,
+    QWidget, QWidgetAction,
 )
 
 from gacha_gl import (BG_MODES, BLEND_MODES, CANVAS_FITS, GLBackdrop, KEEP_FX, PIC_BLENDS,
@@ -56,8 +57,10 @@ from gacha_engine import (AUDIO_EXTS, RANDOM_START_MODES, SYNTH_STYLES,
                           sample_name)
 from gacha_live import NOTE_NAMES, LiveInput, TapTempo, audio_inputs
 from gacha_link import INSTALL_HINT as LINK_INSTALL_HINT, LINK_AVAILABLE, LinkClock
-from gacha_audio import audio_apis, audio_devices, audio_status, BREAK_KINDS, PHRASE_BARS
+from gacha_audio import (audio_apis, audio_devices, audio_status, AUX_MAIN, AUX_SOURCES,
+                         BREAK_KINDS, IN_EQ, IN_MIX, METERS, OUT_EQ, PHRASE_BARS)
 from gacha_audioproc import AudioProxy, audio_host      # the engine, in its own process
+from gacha_glitch import TONE_HZ as GLITCH_HZ           # the glitch test's tone
 from gacha_takes import TakeStore
 from gacha_showrec import new_folder as show_rec_folder, write_meta as show_rec_meta, \
     write_midi as show_rec_midi
@@ -81,8 +84,9 @@ from gacha_freeze import FREEZE
 from gacha_frag import (FRAG_DIRS, FRAG_DIVS, FRAG_PLAYS, FRAG_RATES, FRAG_UNITS, FRAGMENTS,
                         MAX_VOICES)
 import gacha_autofx
-from gacha_fx import (ALL_CHANNELS, AT_SOURCE, AUDIO_FX, BIPOLAR, CHANNELS, FX_SET, FX_SETTINGS,
-                      LOOP, VOICE_LABELS, VOICES)
+from gacha_fx import (ALL_CHANNELS, AT_SOURCE, AUDIO_FX, BIPOLAR, CHANNELS, DECAY_ECHO_TIMES,
+                      EQ_BANDS, EQ_DB, FX_SET, FX_SETTINGS, LOOP, PICKS, VOICE_LABELS, VOICES,
+                      eq_response)
 import gacha_loop
 import gacha_radio
 from gacha_erae import (ERAE_AVAILABLE, PORT as ERAE_PORT, EraeSurface, PAGES as ERAE_PAGES,
@@ -137,7 +141,7 @@ QTabWidget::pane {
     border-radius: 8px;
 }
 QTabBar::tab {
-    background: rgba(28, 11, 9, 99); padding: 6px 16px;
+    background: rgba(28, 11, 9, 99); padding: 6px 14px;
     border-top-left-radius: 8px; border-top-right-radius: 8px;
 }
 QTabBar::tab:selected { background: rgba(188, 38, 26, 171); }
@@ -163,6 +167,15 @@ QPushButton#next { font-weight: bold; font-size: 20px; padding: 4px 14px;
 QPushButton#next:hover { background: rgb(30, 30, 30); }
 QPushButton#next:pressed { background: rgb(60, 60, 60); }
 QPushButton#small { padding: 2px 10px; font-size: 12px; }
+QPushButton#mix { padding: 2px 0px; font-size: 14px; font-weight: bold; border-radius: 6px; }
+QPushButton#mixpick {
+    background: rgba(28, 11, 9, 117); border: 1px solid rgba(212, 48, 30, 170);
+    border-radius: 6px; padding: 2px 2px; font-size: 13px;
+}
+QPushButton#mixpick:hover { border-color: rgba(255, 96, 70, 240); }
+QPushButton#mixpick::menu-indicator { image: none; width: 0px; }
+QCheckBox[role="mixpick"] { font-size: 16px; spacing: 10px; padding: 7px 18px 7px 10px; }
+QCheckBox[role="mixpick"]::indicator { width: 22px; height: 22px; border-radius: 5px; }
 QSpinBox, QDoubleSpinBox, QComboBox, QLineEdit {
     background: rgba(28, 11, 9, 117); border: 1px solid rgba(212, 48, 30, 170);
     border-radius: 6px; padding: 2px 6px;
@@ -172,6 +185,17 @@ QSpinBox:focus, QDoubleSpinBox:focus, QComboBox:focus, QLineEdit:focus {
 }
 QSpinBox:disabled, QDoubleSpinBox:disabled, QComboBox:disabled,
 QLineEdit:disabled { border-color: rgba(212, 48, 30, 70); }
+QToolButton[role="pick"] {
+    background: rgba(28, 11, 9, 117); border: 1px solid rgba(212, 48, 30, 170);
+    border-radius: 6px; padding: 2px 20px 2px 6px;
+}
+QToolButton[role="pick"]:disabled { border-color: rgba(212, 48, 30, 70); }
+QToolButton[role="pick"]::menu-indicator {
+    subcontrol-origin: padding; subcontrol-position: center right; right: 6px;
+}
+QMenu[role="pick"] {
+    background: rgb(42, 18, 14); border: 1px solid rgba(212, 48, 30, 170); padding: 4px 0;
+}
 QCheckBox::indicator {
     width: 16px; height: 16px; border-radius: 4px;
     border: 1px solid rgba(212, 48, 30, 190); background: rgba(28, 11, 9, 144);
@@ -416,12 +440,12 @@ KEYMAP += [("audio_focus", f"afx_{k}", "", f"{lbl} of the focused channel")
            for k, lbl, _d, _t in AUDIO_FX if k not in AT_SOURCE]
 KEYMAP += [("audio_focus", "avol", "", "volume of the focused channel")]
 # the master inserts (VST3 plugins after the racks): a bypass switch and
-# eight knobs, each pointed at a plugin parameter in the Audio FX tab
+# eight knobs, each pointed at a plugin parameter in the AudioFX tab
 KEYMAP += [("vst", "inserts", "", "master inserts (VST3 plugins) off/on")]
 KEYMAP += [("vst", f"vst_{n}", "", f"insert knob {n}: the plugin parameter it is "
-                                  "pointed at in the Audio FX tab")
+                                  "pointed at in the AudioFX tab")
            for n in range(1, VST_KNOBS + 1)]
-# the Video FX tab's pool: every video effect and every shader file can be
+# the VideoFX tab's pool: every video effect and every shader file can be
 # taken out of the show; a button per row toggles that tick
 KEYMAP += [("vfx", f"vfx_{k}", "", f"{lbl}: video effect in the show, off/on")
            for k, lbl, _d, _t in VIDEO_EFFECTS]
@@ -651,7 +675,7 @@ KEYMAP += [("frag", "frag_div", "", "fragments slices per bar as a knob: 4, 8, 1
            ("frag", "frag_d", "", "fragments decay, 0 to 2 s"),
            ("frag", "frag_s", "", "fragments sustain, 0 to 100 %"),
            ("frag", "frag_r", "", "fragments release, 0 to 4 s")]
-# the effect settings (Audio FX tab, under the racks), every channel's: the
+# the effect settings (AudioFX tab, under the racks), every channel's: the
 # reverse delay's pair here, where it was, so the default map after it stands;
 # the rest after the whole table
 FX_LABEL = {k: lbl for k, lbl, _d, _t in AUDIO_FX}
@@ -713,11 +737,13 @@ KEYMAP += [("mc_retrig", "mc_retrig_rate", "", "retrig rate, as a knob: a note e
                                                 "velocity out over the length, positive in"),
            ("mc_retrig", "mc_retrig_vel", "", "retrig velocity, 1 to 127: what the curve "
                                                "starts from")]
-# the rest of the effect settings, every channel's: the menus as knobs
+# the rest of the effect settings, every channel's: the menus as knobs (the
+# decay echo's came later: at the table's end, below)
+ECHO_SETTINGS = tuple(ident for ident, fx, *_ in FX_SETTINGS if fx == "decayecho")
 KEYMAP += [("fxset", ident, "", f"{FX_LABEL[fx]} {label}: {what}"
             + (", as a knob over the menu" if kind == "list" else ""))
            for ident, fx, label, kind, _lo, _hi, _d, _s, what in FX_SETTINGS
-           if ident not in ("rev_time", "rev_fb")]
+           if ident not in ("rev_time", "rev_fb") + ECHO_SETTINGS]
 # the racks' decay (gacha_fx.AT_SOURCE: how long each sample plays, whole at
 # the top, 10 ms at the bottom), the four stems', the focused channel's and
 # every voice's: after the whole table, so the stock map above stays put
@@ -726,6 +752,8 @@ def _source_rows(key):
     """The rows of one of the players' knobs (gacha_fx.AT_SOURCE): the four
     stems', the focused channel's, every voice's."""
     lbl = FX_LABEL[key]
+    if key in PICKS:                                      # a pick from a list, not an amount
+        lbl += ", as a knob over its list (off at the bottom)"
     return [(f"audio_{ch}", f"afx_{ch}_{key}", "", f"{ch}: {lbl}") for ch in CHANNELS[1:]] \
         + [("audio_focus", f"afx_{key}", "", f"{lbl} of the focused channel")] \
         + [(f"rack_{v}", f"afx_{v}_{key}", "", f"{VOICE_LABELS[v]}: {lbl}") for v in VOICES]
@@ -746,7 +774,7 @@ KEYMAP += [("loop", "loop", "Ctrl+L", "loop the file selected in the Samples or 
                                              "smooth, tape"),
            ("loop", "loop_speed_next", "", "next reading of the loop's tempo: auto, x1, x1/2, x2")]
 KEYMAP += [("audio_loop", f"afx_{LOOP}_{k}", "", f"{LOOP}: {lbl}") for k, lbl, _d, _t in AUDIO_FX
-           if k != "decayrnd"]                    # (the loop has no decay random)
+           if k not in ("decayrnd", "decayecho")]   # (the loop has no decay random, no decay echo)
 KEYMAP += [("audio_loop", f"avol_{LOOP}", "", f"{LOOP}: volume"),
            ("audio_focus", f"focus_{LOOP}", "", "focus the loop's channel for the focused knobs")]
 # the decay random (the decay left to chance, sample by sample): the stems',
@@ -762,21 +790,79 @@ KEYMAP += [("radio", "radio", "O", "the radio off/on: the row selected in the Ra
            ("radio", "radio_next", "Alt+.", "the next station of the Radio tab's list instead"),
            ("radio", "radio_prev", "Alt+,", "the station before it instead"),
            ("radio", "radio_vol", "", "level, 0 to 100 %: the radio's own, before the live rack")]
+# the audio inputs (gacha_audio.IN_MIX: the interface's first three stereo
+# pairs, a deck, a drum machine, a turntable): each one's switch and its
+# level; at the table's end like the radio's rows, and for the same reason
+IN_NAMES = ("1-2", "3-4", "5-6")
+KEYMAP += [("inputs", f"in{_k}", "", f"input {_n} off/on: heard or not (a take of it is "
+                                     "recorded either way while its takes tick is on)")
+           for _k, _n in enumerate(IN_NAMES, 1)]
+KEYMAP += [("inputs", f"in{_k}_vol", "", f"{_n} level, 0 to 100 %: the input's own, as heard "
+                                         "and as the takes record it")
+           for _k, _n in enumerate(IN_NAMES, 1)]
+IN_ROWS = {f"in{_k}{_s}" for _k in range(1, len(IN_NAMES) + 1) for _s in ("", "_vol")}
+# outputs 3 and 4 (gacha_audio's aux_gain): each one's own volume, under the
+# main one; at the table's end like the inputs' rows, and for the same reason
+OUT_NAMES = ("3", "4")
+KEYMAP += [("outputs", f"out{_n}_vol", "", f"output {_n} volume, 0 to 100 %: the output's own, "
+                                           "under the main volume")
+           for _n in OUT_NAMES]
+OUT_ROWS = {f"out{_n}_vol" for _n in OUT_NAMES}
+# the racks' EQ (gacha_fx.EQ_BANDS: a low shelf, a bell, a high shelf, each a
+# gain in dB, flat in the middle of its knob): the focused channel's three,
+# then every channel's; at the table's end once more
+KEYMAP += [("audio_focus", f"eq_{k}", "", f"EQ {lbl} of the focused channel")
+           for k, lbl, *_ in EQ_BANDS]
+KEYMAP += [("audio_eq", f"eq_{_ch}_{k}", "", f"{VOICE_LABELS.get(_ch, _ch)}: EQ {lbl}")
+           for _ch in ALL_CHANNELS for k, lbl, *_ in EQ_BANDS]
+# ...and the outputs' (gacha_audio.OUT_EQ): the main pair's, outputs 3 and 4's
+OUT_EQ_LABELS = {"main": "main", "out3": "output 3", "out4": "output 4"}
+KEYMAP += [("outputs", f"eq_{_o}_{k}", "", f"{OUT_EQ_LABELS[_o]} EQ {lbl}, -{EQ_DB:g} to +{EQ_DB:g} "
+                                           "dB, flat in the middle")
+           for _o in OUT_EQ for k, lbl, *_ in EQ_BANDS]
+# ...and the inputs' (gacha_audio.IN_EQ): each pair's, the radio's; the table's last again
+IN_EQ_LABELS = {**{f"in{_k}": f"inputs {_n}" for _k, _n in enumerate(IN_NAMES, 1)}, "radio": "radio"}
+KEYMAP += [("radio" if _i == "radio" else "inputs", f"eq_{_i}_{k}", "",
+            f"{'' if _i == 'radio' else IN_EQ_LABELS[_i][7:] + ' '}EQ {lbl}, -{EQ_DB:g} to +{EQ_DB:g} dB, "
+            "flat in the middle")
+           for _i in IN_EQ for k, lbl, *_ in EQ_BANDS]
+# every EQ there is, in the Mixer tab's order: the inputs, the racks, 3, 4, main
+EQ_CHANNELS = IN_EQ + ALL_CHANNELS + OUT_EQ[1:] + OUT_EQ[:1]
+IO_EQ = IN_EQ + OUT_EQ                                    # those of the device's ins and outs
+EQ_ROWS = {f"eq_{k}" for k, *_ in EQ_BANDS} \
+    | {f"eq_{_ch}_{k}" for _ch in EQ_CHANNELS for k, *_ in EQ_BANDS}
+# what outputs 3 and 4 can carry (gacha_audio.AUX_SOURCES), as their menus
+# and their buttons name it
+AUX_LABELS = {AUX_MAIN: "main: the same as outputs 1-2",
+              "live": "live: the inputs and the radio", "drums": "drums: the whole kit",
+              **{_v: f"drums: the {VOICE_LABELS[_v]} alone" for _v in VOICES},
+              "layers": "layers", "chops": "chops", "events": "events",
+              LOOP: "loop", "click": "click: the metronome"}
+# the decay echo (the row under the decay random: the dub throw on what the
+# decay cuts very short), a pick from a list as a knob over it: the stems',
+# the focused channel's and the voices'; then its settings; the table's last
+# once more
+KEYMAP += _source_rows("decayecho")
+KEYMAP += [("fxset", ident, "", f"{FX_LABEL[fx]} {label}: {what}"
+            + (", as a knob over the menu" if kind == "list" else ""))
+           for ident, fx, label, kind, _lo, _hi, _d, _s, what in FX_SETTINGS
+           if ident in ECHO_SETTINGS]
 # rows a saved MIDI map may not know yet: one whose stock binding is a control
 # the saved map already uses comes up unbound (see _midi_setup)
 LATE_ROWS = DECAY_ROWS | {f"afx_{LOOP}_{k}" for k, *_ in AUDIO_FX} \
     | {f"avol_{LOOP}", f"focus_{LOOP}", "loop", "loop_next", "loop_prev", "loop_stretch_next",
-       "loop_speed_next", "radio", "radio_next", "radio_prev", "radio_vol"}
+       "loop_speed_next", "radio", "radio_next", "radio_prev", "radio_vol"} | IN_ROWS | OUT_ROWS \
+    | EQ_ROWS | set(ECHO_SETTINGS)
 # a rack knob at rest: the effects at 0, the decay and the volume at 1
 AFX_REST = {**{k: d for k, _l, d, _t in AUDIO_FX}, "vol": 1.0}
 # the rack knobs an auto fx group never sets or clears: the volumes are the
 # mix, yours; the stems' decays are yours too, auto song rides them without
 # touching the knob (its decay ride); the drum voices' decays are auto fx
-# drums' (gacha_autofx's decay section), like the voices' effects
 # drums' (gacha_autofx's decay section), like the voices' effects; the decay
 # random is the player's own hand on every rack (auto fx drums and auto
-# song raise it by moves in the engine, never by the knob)
-AFX_OWN = {"stems": {"vol"} | AT_SOURCE, "drums": {"vol", "decayrnd"}}
+# song raise it by moves in the engine, never by the knob), and so is the
+# decay echo's pick
+AFX_OWN = {"stems": {"vol"} | AT_SOURCE, "drums": {"vol", "decayrnd", "decayecho"}}
 _MC_KNOBS = [key for key, _cc, _l, kind, *_ in CYCLES_PARAMS if kind != "on"]
 MC_CONTINUOUS = {f"mc_{_t}_{k}" for _t in MC_TRACKS for k in _MC_KNOBS} \
     | {f"mc_{k}" for k in _MC_KNOBS} \
@@ -795,6 +881,7 @@ CONTINUOUS = {"ab", "volume", "sync", "shader_mix", "shader_pick", "avol", "burs
               "frag_repeats", "frag_shape", "frag_a", "frag_d", "frag_s", "frag_r",
               "rev_time", "rev_fb", "freeze_size", "freeze_smear", "freeze_pitch",
               "freeze_a", "freeze_r", "radio_vol"} \
+    | {_i for _i in IN_ROWS if _i.endswith("_vol")} | OUT_ROWS | EQ_ROWS \
     | {f"lfo_{_n}_depth" for _n in range(1, LFO_SLOTS + 1)} \
     | {f"macro_{_n}" for _n in range(1, MACRO_SLOTS + 1)} \
     | {f"grade_{k}" for k, *_ in VIDEO_GRADE} | {f"fx_{k}" for k, *_ in VIDEO_EFFECTS} \
@@ -820,6 +907,9 @@ KEYMAP_GROUPS = {"show": "picture", "tape": "tape", "clock": "clock",
                  "macro": "macros", "frag": "fragments: the sliced bar",
                  "loop": "loop: a file on the clock's bar", "audio_loop": "audio rack: loop",
                  "radio": "radio: a station as the tape",
+                 "inputs": "audio inputs: the interface's pairs",
+                 "outputs": "audio outputs: 3 and 4, the main pair's EQ",
+                 "audio_eq": "audio racks: EQ",
                  **{f"audio_{_ch}": f"audio rack: {_ch}" for _ch in CHANNELS},
                  **{f"rack_{_v}": f"audio rack: {VOICE_LABELS[_v]} voice" for _v in VOICES},
                  **{f"mc_{_t}": f"Model:Cycles: track {_t} ({DRUM_LABELS[MC_ROLE[_t]]})"
@@ -828,6 +918,7 @@ KEYMAP_GROUPS = {"show": "picture", "tape": "tape", "clock": "clock",
                  "mc_fx": "Model:Cycles: delay and reverb", "mc_retrig": "Model:Cycles: retrig"}
 VOICE_SHORT = {"kick": "kick", "snare": "snare", "hihat": "c.hat", "ohat": "o.hat",
                "ride": "ride", "glitch": "stutter", "sub": "sub"}
+AUX_SHORT = {**{_s: _s for _s in AUX_SOURCES}, **VOICE_SHORT}   # on the outputs' buttons
 LFO_LABEL_FIX = {"ab": "A/B", "volume": "main volume", "sync": "audio sync delay",
                  "frag_div": "fragments: slices", "frag_slice": "fragments: slice",
                  "frag_size": "fragments: grain size", "frag_rate": "fragments: grain rate",
@@ -2055,7 +2146,7 @@ class AppPlayer(QObject):
 
 
 class AfxSpin(QDoubleSpinBox):
-    """A rack knob of the Audio FX grid. While an auto fx move is on it
+    """A rack knob of the AudioFX grid. While an auto fx move is on it
     (the audio engine runs the moves, LiveAudio.move_values) it shows the
     move's amount, lit, instead of its own value; the value itself never
     changes, so the rack, the MIDI map, the scenes, the macros and the
@@ -2094,6 +2185,33 @@ class AfxSpin(QDoubleSpinBox):
             self.show_move(None)
         self._shown = None
         super().focusInEvent(e)
+
+
+class AfxPick(QComboBox):
+    """A rack cell of the AudioFX grid that is a pick from a list, not an
+    amount (gacha_fx.PICKS: the decay echo's time). A menu that answers
+    like the grid's knobs (value, setValue, minimum, maximum, valueChanged),
+    its value the row picked, so the rack, the MIDI map, the scenes, the
+    macros and the LFOs reach it as they do a knob: 0..1 over the list."""
+
+    valueChanged = Signal(float)
+
+    def __init__(self, names):
+        super().__init__()
+        self.addItems(list(names))
+        self.currentIndexChanged.connect(lambda i: self.valueChanged.emit(float(i)))
+
+    def value(self):
+        return float(self.currentIndex())
+
+    def setValue(self, v):
+        self.setCurrentIndex(max(0, min(self.count() - 1, int(round(float(v))))))
+
+    def minimum(self):
+        return 0.0
+
+    def maximum(self):
+        return float(self.count() - 1)
 
 
 class McSpin(QSpinBox):
@@ -2395,6 +2513,548 @@ class PerfMeter(QWidget):
         if self.repeat is not None and self.pos is not None:
             self._paint_repeat(p, cw, gap, top, ch)
         p.end()
+
+
+MIX_MARKS_DB = (0, -6, -12, -24, -48)     # the lines of a mixer fader's scale
+
+
+def mix_pos(gain):
+    """Where a gain, or a meter's level, sits on a mixer fader's travel
+    (0..1): its square root, so unity is the top, -12 dB half way up and
+    -24 dB a quarter; the racks', the inputs' and the radio's own taper."""
+    return math.sqrt(gain) if 0.0 < gain < 1.0 else 0.0 if gain <= 0.0 else 1.0
+
+
+def mix_db(pos):
+    """A fader's place as text, in dB under unity."""
+    return "-∞" if pos <= 0.0005 else f"{40.0 * math.log10(pos):.1f}"
+
+
+class MixFader(QWidget):
+    """A mixer strip's fader, made for a finger, with the strip's level
+    meter behind its cap. The whole well is the handle: press anywhere in
+    it and drag, the cap moves with the finger from where it was, never
+    jumping to the touch (a fader touched by mistake keeps its level). It
+    takes touch points of its own, so two faders move under two fingers;
+    the mouse drags the same way, Shift for a quarter of the travel, and
+    the wheel steps it by a hundredth. `moved` says where the hand put it
+    (0..1); set_pos() places it from outside without a word. The meter and
+    the cap share one scale (mix_pos): the lines are MIX_MARKS_DB, a cap
+    on a line lets that much through, a meter at a line reads that level.
+    The meter's bar is the peak the engine holds and lets fall; the line
+    above it the highest of the last second and a half, red once it has
+    reached full scale."""
+
+    moved = Signal(float)
+    released = Signal()                    # the hand let go
+
+    CAP_H = 26.0                           # the cap's height
+    PAD = 4.0
+    HOLD_S = 1.5
+    WELL = QColor(28, 11, 9, 150)
+    BED = QColor(0, 0, 0, 70)
+    MARK = QColor(242, 233, 229, 70)
+    ZONES = ((0.0, 0.5, QColor(242, 233, 229, 190)),                    # up to -12 dB
+             (0.5, 10.0 ** (-3.0 / 40.0), QColor(255, 214, 80, 235)),   # up to -3 dB
+             (10.0 ** (-3.0 / 40.0), 1.0, QColor(255, 84, 56, 245)))    # the top
+    HOLD = QColor(242, 233, 229, 230)
+    OVER = QColor(255, 60, 40)
+    CAP = QColor(242, 233, 229, 46)
+    CAP_EDGE = QColor(242, 233, 229, 200)
+    CAP_HELD = QColor(255, 120, 60, 150)
+    CAP_HELD_EDGE = QColor(255, 210, 170, 250)
+    CAP_LINE = QColor(242, 233, 229, 235)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.pos = 1.0
+        self.level = 0.0                   # the meter's bar and its hold line, as places (mix_pos)
+        self.hold = 0.0
+        self.held = False                  # under a finger or the mouse button
+        self._grab = None                  # (y at the press or the last stop, pos there)
+        self._touch = None                 # the touch point that has it
+        self._fine = False                 # Shift held under the mouse: a quarter of the travel
+        self._hold_t = 0.0
+        self._shown = None                 # the meter as last painted, in pixels
+        self.setAttribute(Qt.WA_AcceptTouchEvents)
+        self.setFocusPolicy(Qt.NoFocus)    # the keys stay the show's
+        self.setMinimumSize(40, 96)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+
+    # ---- geometry: the cap's centre travels between these two
+    def _span(self):
+        half = self.CAP_H / 2.0 + self.PAD
+        return half, max(half + 1.0, self.height() - half)
+
+    def _meter_x(self):
+        mw = max(8.0, self.width() * 0.26)
+        return (self.width() - mw) / 2.0, mw
+
+    # ---- from outside
+    def set_pos(self, pos):
+        pos = max(0.0, min(1.0, float(pos)))
+        if pos != self.pos:
+            self.pos = pos
+            self.update()
+
+    def set_level(self, amp, now):
+        """The meter: `amp` the peak as the engine has it (1 = full scale)."""
+        lv = mix_pos(amp)
+        if lv >= self.hold:
+            self.hold, self._hold_t = lv, now
+        elif now - self._hold_t > self.HOLD_S:
+            self.hold = lv
+        self.level = lv
+        top, bot = self._span()
+        shown = (round(lv * (bot - top)), round(self.hold * (bot - top)))
+        if shown != self._shown:
+            self._shown = shown
+            x, w = self._meter_x()
+            self.update(int(x) - 1, 0, int(w) + 3, self.height())
+
+    # ---- the hand
+    def _press(self, y):
+        self._grab = (y, self.pos)
+        self.held = True
+        self.update()
+
+    def _drag(self, y, fine=False):
+        if self._grab is None:
+            return
+        y0, p0 = self._grab
+        top, bot = self._span()
+        want = p0 + (y0 - y) / (bot - top) * (0.25 if fine else 1.0)
+        pos = max(0.0, min(1.0, want))
+        if pos != want:                    # at an end: it leaves the end as the hand turns back
+            self._grab = (y, pos)
+        pos = self._settle(pos, bot - top)
+        if pos != self.pos:
+            self.pos = pos
+            self.update()
+            self.moved.emit(pos)
+
+    def _settle(self, pos, travel):
+        """Where a drag to `pos` lands (`travel` the cap's way in pixels):
+        there. A fader with a place to rest at overrides it (EqFader)."""
+        return pos
+
+    def _release(self):
+        self._grab, self._touch = None, None
+        if self.held:
+            self.held = False
+            self.update()
+            self.released.emit()
+
+    def rest(self):
+        """The meter at nothing, its hold line gone: nobody is measuring."""
+        if self.level or self.hold:
+            self.level, self.hold, self._shown = 0.0, 0.0, None
+            self.update()
+
+    def event(self, e):
+        t = e.type()
+        if t == QEvent.TouchBegin:
+            pts = e.points()
+            if pts and self.isEnabled() and self._grab is None:
+                self._touch = pts[0].id()
+                self._press(pts[0].position().y())
+            e.accept()
+            return True
+        if t == QEvent.TouchUpdate:
+            for pt in e.points():
+                if pt.id() == self._touch:
+                    if pt.state() == QEventPoint.State.Released:
+                        self._release()
+                    else:
+                        self._drag(pt.position().y())
+            e.accept()
+            return True
+        if t in (QEvent.TouchEnd, QEvent.TouchCancel):
+            self._release()
+            e.accept()
+            return True
+        return super().event(e)
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton and self._touch is None:
+            self._press(e.position().y())
+            e.accept()
+
+    def mouseMoveEvent(self, e):
+        if self._grab is not None and self._touch is None:
+            fine = bool(e.modifiers() & Qt.ShiftModifier)
+            if fine != self._fine:                         # Shift pressed or let go under way:
+                self._fine = fine                          # on from where the cap is
+                self._grab = (e.position().y(), self.pos)
+            self._drag(e.position().y(), fine)
+            e.accept()
+
+    def mouseReleaseEvent(self, e):
+        if e.button() == Qt.LeftButton and self._touch is None:
+            self._fine = False
+            self._release()
+            e.accept()
+
+    def wheelEvent(self, e):
+        steps = e.angleDelta().y() / 120.0
+        if steps and self.isEnabled():
+            pos = max(0.0, min(1.0, self.pos + 0.01 * steps))
+            if pos != self.pos:
+                self.pos = pos
+                self.update()
+                self.moved.emit(pos)
+        e.accept()
+
+    def changeEvent(self, e):
+        if e.type() == QEvent.EnabledChange:
+            self._release()
+            self.update()
+        super().changeEvent(e)
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        live = self.isEnabled()
+        top, bot = self._span()
+        travel = bot - top
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.WELL)
+        p.drawRoundedRect(QRectF(0, 0, w, h), 8, 8)
+        p.setBrush(self.MARK)                              # the scale, on both edges
+        for db in MIX_MARKS_DB:
+            y = bot - 10.0 ** (db / 40.0) * travel
+            p.drawRect(QRectF(3, y - 0.5, 7, 1))
+            p.drawRect(QRectF(w - 10, y - 0.5, 7, 1))
+        mx, mw = self._meter_x()                           # the meter's bed and its bar
+        p.setBrush(self.BED)
+        p.drawRoundedRect(QRectF(mx, top, mw, travel), 3, 3)
+        if live and self.level > 0.0:
+            for lo, hi, colour in self.ZONES:
+                if self.level <= lo:
+                    break
+                y1, y0 = bot - min(self.level, hi) * travel, bot - lo * travel
+                p.setBrush(colour)
+                p.drawRect(QRectF(mx, y1, mw, y0 - y1))
+        if live and self.hold > 0.02:                      # the highest lately
+            y = bot - self.hold * travel
+            p.setBrush(self.OVER if self.hold >= 1.0 else self.HOLD)
+            p.drawRect(QRectF(mx, y - 1, mw, 2))
+        y = bot - self.pos * travel                        # the cap, the meter seen through it
+        edge = QColor(self.CAP_HELD_EDGE if self.held else self.CAP_EDGE)
+        fill = QColor(self.CAP_HELD if self.held else self.CAP)
+        line = QColor(self.CAP_LINE)
+        if not live:
+            for c in (edge, fill, line):
+                c.setAlpha(c.alpha() // 4)
+        p.setPen(QPen(edge, 1.5))
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(2, y - self.CAP_H / 2.0, w - 4, self.CAP_H), 6, 6)
+        p.setPen(Qt.NoPen)
+        p.setBrush(line)
+        p.drawRect(QRectF(7, y - 1, w - 14, 2))
+        p.end()
+
+
+class EqFader(MixFader):
+    """A band of the EQ as a fader: MixFader's hand (a relative drag, its
+    own touch points, Shift and the wheel), on a scale with nothing in the
+    middle: the cap half way up is flat, the top +EQ_DB dB, the bottom as
+    much down. A bar runs from the middle line to the cap, warm above it,
+    pale below, so a glance tells boost from cut. A drag that comes
+    within DETENT_PX of the middle rests there: flat is a place a finger
+    can find. No meter."""
+
+    BOOST = QColor(255, 140, 80, 220)
+    CUT = QColor(242, 233, 229, 150)
+    MARKS = (-12, -6, 0, 6, 12)
+    DETENT_PX = 4.0
+
+    def _settle(self, pos, travel):
+        return 0.5 if abs(pos - 0.5) * travel < self.DETENT_PX else pos
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        live = self.isEnabled()
+        top, bot = self._span()
+        travel = bot - top
+        mid = (top + bot) / 2.0
+        p.setPen(Qt.NoPen)
+        p.setBrush(self.WELL)
+        p.drawRoundedRect(QRectF(0, 0, w, h), 8, 8)
+        for db in self.MARKS:                              # the scale; the middle line right across
+            y = mid - db / (2.0 * EQ_DB) * travel
+            p.setBrush(QColor(242, 233, 229, 130) if db == 0 else self.MARK)
+            if db == 0:
+                p.drawRect(QRectF(3, y - 0.5, w - 6, 1))
+            else:
+                p.drawRect(QRectF(3, y - 0.5, 7, 1))
+                p.drawRect(QRectF(w - 10, y - 0.5, 7, 1))
+        mx, mw = self._meter_x()
+        p.setBrush(self.BED)
+        p.drawRoundedRect(QRectF(mx, top, mw, travel), 3, 3)
+        y = bot - self.pos * travel
+        if live and abs(y - mid) >= 1.0:                   # the bar: from flat to the cap
+            p.setBrush(self.BOOST if y < mid else self.CUT)
+            p.drawRect(QRectF(mx, min(y, mid), mw, abs(y - mid)))
+        edge = QColor(self.CAP_HELD_EDGE if self.held else self.CAP_EDGE)
+        fill = QColor(self.CAP_HELD if self.held else self.CAP)
+        line = QColor(self.CAP_LINE)
+        if not live:
+            for c in (edge, fill, line):
+                c.setAlpha(c.alpha() // 4)
+        p.setPen(QPen(edge, 1.5))
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(2, y - self.CAP_H / 2.0, w - 4, self.CAP_H), 6, 6)
+        p.setPen(Qt.NoPen)
+        p.setBrush(line)
+        p.drawRect(QRectF(7, y - 1, w - 14, 2))
+        p.end()
+
+
+class MixEqBadge(QWidget):
+    """A strip's EQ at a glance, and the way to it: three small bars over
+    the fader, low, mid, high, each from the middle line up for a boost
+    and down for a cut, nothing while the band is flat. A press on it
+    opens the channel's EQ in the Mixer tab's panel (`pressed`); its frame
+    is lit while it is the one open."""
+
+    pressed = Signal()
+    H = 24
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.gains = (0.0,) * len(EQ_BANDS)
+        self.selected = False
+        self.setFixedHeight(self.H)
+        self.setFocusPolicy(Qt.NoFocus)
+
+    def set_gains(self, gains):
+        gains = tuple(float(g) for g in gains)
+        if gains != self.gains:
+            self.gains = gains
+            self.update()
+
+    def set_selected(self, on):
+        if on != self.selected:
+            self.selected = on
+            self.update()
+
+    def mousePressEvent(self, e):
+        if e.button() == Qt.LeftButton:
+            self.pressed.emit()
+            e.accept()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        live = self.isEnabled()
+        p.setPen(QPen(QColor(255, 170, 120, 240), 1.5) if self.selected
+                 else QPen(QColor(255, 255, 255, 34), 1))
+        p.setBrush(QColor(255, 120, 60, 60) if self.selected else MixFader.WELL)
+        p.drawRoundedRect(QRectF(0.75, 0.75, w - 1.5, h - 1.5), 6, 6)
+        p.setPen(Qt.NoPen)
+        mid, reach = h / 2.0, h / 2.0 - 4.0
+        p.setBrush(QColor(242, 233, 229, 60 if live else 25))
+        p.drawRect(QRectF(6, mid - 0.5, w - 12, 1))
+        n = len(self.gains)
+        bw = max(4.0, (w - 12) / n * 0.5)
+        for i, g in enumerate(self.gains):
+            if not live or abs(g) < 0.25:
+                continue
+            cx = 6 + (w - 12) * (i + 0.5) / n
+            bar = max(2.0, math.sqrt(min(1.0, abs(g) / EQ_DB)) * reach)   # a few dB still show
+            p.setBrush(EqFader.BOOST if g > 0 else EqFader.CUT)
+            p.drawRect(QRectF(cx - bw / 2, mid - bar if g > 0 else mid, bw, bar))
+        p.end()
+
+
+class EqCurve(QWidget):
+    """What the EQ does, drawn: the gain over the frequencies, 20 Hz to
+    20 kHz on a scale of octaves, +-18 dB, from gacha_fx.eq_response (the
+    filters' own curve), with a mark at each band's frequency."""
+
+    F_LO, F_HI, DB = 20.0, 20000.0, 18.0
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.gains = {}
+        self._freqs = np.geomspace(self.F_LO, self.F_HI, 120)
+        self._curve = np.zeros(len(self._freqs))
+        self._stale = False                # the curve is worked out when it is painted,
+        self.setMinimumSize(120, 80)       # not each time an LFO moves a band out of sight
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def set_gains(self, gains):
+        gains = {k: float(v) for k, v in gains.items()}
+        if gains != self.gains:
+            self.gains, self._stale = gains, True
+            self.update()
+
+    def _x(self, f, w):
+        return 6 + (w - 12) * math.log(f / self.F_LO) / math.log(self.F_HI / self.F_LO)
+
+    def paintEvent(self, _event):
+        if self._stale:
+            self._curve, self._stale = eq_response(self.gains, self._freqs), False
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+        w, h = self.width(), self.height()
+        p.setPen(Qt.NoPen)
+        p.setBrush(MixFader.WELL)
+        p.drawRoundedRect(QRectF(0, 0, w, h), 8, 8)
+        mid, reach = h / 2.0, h / 2.0 - 14.0
+        font = p.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        for db in (-12, 0, 12):                            # the levels
+            y = mid - db / self.DB * reach
+            p.setPen(QPen(QColor(242, 233, 229, 110 if db == 0 else 40), 1))
+            p.drawLine(QPointF(6, y), QPointF(w - 6, y))
+        for _key, _l, _kind, hz, _q in EQ_BANDS:           # the bands' frequencies
+            x = self._x(hz, w)
+            p.setPen(QPen(QColor(242, 233, 229, 40), 1))
+            p.drawLine(QPointF(x, 12), QPointF(x, h - 14))
+            p.setPen(QColor(242, 233, 229, 120))
+            text = f"{hz / 1000:g}k" if hz >= 1000 else f"{hz:g}"
+            p.drawText(QRectF(x - 30, h - 14, 60, 13), Qt.AlignCenter, text)
+        pts = [QPointF(self._x(f, w), mid - max(-self.DB, min(self.DB, d)) / self.DB * reach)
+               for f, d in zip(self._freqs, self._curve)]
+        flat = not np.any(self._curve)
+        p.setPen(QPen(QColor(242, 233, 229, 120) if flat else QColor(255, 150, 90, 250), 2.0))
+        p.setBrush(Qt.NoBrush)
+        p.drawPolyline(QPolygonF(pts))
+        p.end()
+
+
+class MixScale(QWidget):
+    """The faders' scale, written once beside a row of strips: the dB of
+    MIX_MARKS_DB at the heights of a MixFader's lines. `like` is a fader
+    of the row: the scale keeps its place and its height."""
+
+    def __init__(self, like, parent=None):
+        super().__init__(parent)
+        self.like = like
+        self.setFixedWidth(26)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, _event):
+        f = self.like
+        if f.height() <= 0:
+            return
+        p = QPainter(self)
+        font = p.font()
+        font.setPixelSize(11)
+        p.setFont(font)
+        p.setPen(QColor(242, 233, 229, 110))
+        y0 = f.mapTo(self.parentWidget(), QPoint(0, 0)).y() - self.y()
+        top, bot = f._span()
+        for db in MIX_MARKS_DB:
+            y = y0 + bot - 10.0 ** (db / 40.0) * (bot - top)
+            p.drawText(QRectF(0, y - 8, self.width() - 3, 16), Qt.AlignRight | Qt.AlignVCenter,
+                       str(-db))
+        p.end()
+
+
+class MixStrip(QWidget):
+    """One strip of the Mixer tab, top to bottom: its name, a slot over
+    the fader (a rack's strip has its EQ's bars there, put_top(); the
+    others leave it empty, so every fader starts at the same height), the
+    fader with the meter in it (MixFader), a row for its switches (M and
+    S, or on) and the level in dB. `box` is the strip's column."""
+
+    SWITCH_H = 34                          # a finger's worth
+
+    def __init__(self, title, parent=None):
+        super().__init__(parent)
+        self.name = QLabel(title)
+        self.name.setAlignment(Qt.AlignCenter)
+        self.name.setStyleSheet("font-size: 13px; font-weight: bold;")
+        self.top = QWidget()
+        self.top.setFixedHeight(MixEqBadge.H)
+        self.fader = MixFader()
+        self.switches = QHBoxLayout()
+        self.switches.setContentsMargins(0, 0, 0, 0)
+        self.switches.setSpacing(3)
+        self._blank = QWidget()                            # the row's height while it has no switch
+        self._blank.setFixedHeight(self.SWITCH_H)
+        self.switches.addWidget(self._blank)
+        self.readout = QLabel("")
+        self.readout.setAlignment(Qt.AlignCenter)
+        self.readout.setProperty("role", "sub")
+        self.box = QVBoxLayout(self)
+        self.box.setContentsMargins(0, 0, 0, 0)
+        self.box.setSpacing(4)
+        self.box.addWidget(self.name)
+        self.box.addWidget(self.top)
+        self.box.addWidget(self.fader, stretch=1)
+        self.box.addLayout(self.switches)
+        self.box.addWidget(self.readout)
+
+    def put_top(self, widget):
+        """A widget into the slot over the fader, in the empty one's place."""
+        self.box.replaceWidget(self.top, widget)
+        self.top.deleteLater()
+        self.top = widget
+        return widget
+
+    def add_switch(self, text, tip):
+        b = QPushButton(text)
+        b.setObjectName("mix")
+        b.setCheckable(True)
+        b.setFocusPolicy(Qt.NoFocus)
+        b.setFixedHeight(self.SWITCH_H)
+        b.setMinimumWidth(1)
+        b.setToolTip(tip)
+        return self.put(b)
+
+    def put(self, widget):
+        """A widget into the switches' row, a share of its width."""
+        if self._blank is not None:
+            self.switches.removeWidget(self._blank)
+            self._blank.deleteLater()
+            self._blank = None
+        self.switches.addWidget(widget, stretch=1)
+        return widget
+
+
+class MixPage(QWidget):
+    """The Mixer tab's page: its strips all one width, the widest its
+    fullest row has room for, between a finger's width and a roomy one;
+    narrower than that the page scrolls sideways."""
+
+    MARGIN, GAP, GROUP_GAP = 8, 4, 14
+    SCALE_W = 26
+    STRIP_MIN, STRIP_MAX = 46, 92
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._strips, self._n, self._fixed, self._w = [], 1, 0, None
+
+    def set_strips(self, strips, widest_row):
+        """`widest_row`: the sizes of the groups in the row with the most
+        strips (a scale before them, a group gap between and after)."""
+        self._strips, self._n = list(strips), max(1, sum(widest_row))
+        self._fixed = (2 * self.MARGIN + self.SCALE_W + self.GROUP_GAP * (len(widest_row) + 1)
+                       + self.GAP * sum(g - 1 for g in widest_row))
+        self._fit()
+
+    def _fit(self):
+        if not self._strips:
+            return
+        w = max(self.STRIP_MIN, min(self.STRIP_MAX, (self.width() - self._fixed) // self._n))
+        if w != self._w:
+            self._w = w
+            for s in self._strips:
+                s.setFixedWidth(w)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit()
 
 
 class DragSpin(QObject):
@@ -2778,7 +3438,7 @@ class Main(QMainWindow):
             tabs.addTab(w, title)
         tabs.addTab(self._build_radio(), "Radio")
         tabs.addTab(self.outputs_list, "Outputs")
-        tabs.addTab(self._scrolling(self._build_mixer()), "Mixer")
+        tabs.addTab(self._scrolling(self._build_mixer()), "Arrange")
         # the lists pane is 40 % of the interface: pages scroll rather
         # than force the pane wide
         for i in range(tabs.count()):
@@ -2879,6 +3539,7 @@ class Main(QMainWindow):
         self._gl_log_timer.timeout.connect(self._drain_gl_log)
         self._gl_log_timer.start(500)
         self.ui = split
+        self._mixer_fill()                # every volume exists now: the Mixer tab's strips
         QApplication.instance().installEventFilter(self)
         # a finger (or the mouse) dragging up or down on any number box
         self._drag_spin = DragSpin(self)
@@ -2989,6 +3650,10 @@ class Main(QMainWindow):
         for k, *_ in AUDIO_FX:
             self.actions[f"afx_{k}"] = self._afx_focused(k)
         self.actions["avol"] = self._afx_focused("vol")
+        for (ch, band), sp in self.eq.items():             # the EQ: every band, the focused three
+            self.actions[f"eq_{ch}_{band}"] = self._frac_setter(sp)
+        for band, *_ in EQ_BANDS:
+            self.actions[f"eq_{band}"] = self._eq_focused(band)
         for ch in ALL_CHANNELS:
             self.actions[f"focus_{ch}"] = lambda ch=ch: self.afx_focus.setCurrentText(ch)
         self.actions["inserts"] = self.vst_bypass.toggle
@@ -3001,6 +3666,11 @@ class Main(QMainWindow):
                              "radio_next": lambda: self.radio_step(1),
                              "radio_prev": lambda: self.radio_step(-1),
                              "radio_vol": self._frac_setter(self.radio_vol)})
+        for k, row in enumerate(self.in_rows, 1):          # the input pairs: switch and level
+            self.actions[f"in{k}"] = row["on"].toggle
+            self.actions[f"in{k}_vol"] = self._frac_setter(row["vol"])
+        for name, row in zip(OUT_NAMES, self.aux_rows):    # outputs 3 and 4: their volumes
+            self.actions[f"out{name}_vol"] = self._frac_setter(row["vol"])
         for k, cb in self.vfx_on.items():
             self.actions[f"vfx_{k}"] = cb.toggle
         for name, cb in self.shader_on.items():
@@ -3045,11 +3715,15 @@ class Main(QMainWindow):
         self.knob_widgets = {"volume": self.vol, "sync": self.through_sync,
                              "shader_mix": self.shader_mix, "ab": self.perf_ab,
                              "rep_pos": self.rep_pos, "radio_vol": self.radio_vol}
+        self.knob_widgets.update({f"in{k}_vol": row["vol"] for k, row in enumerate(self.in_rows, 1)})
+        self.knob_widgets.update({f"out{name}_vol": row["vol"]
+                                  for name, row in zip(OUT_NAMES, self.aux_rows)})
         self.knob_widgets.update({f"grade_{k}": sp for k, sp in self.grade.items()})
         self.knob_widgets.update({f"fx_{k}": sp for k, sp in self.vfx.items()})
         self.knob_widgets.update({f"canvas_{k}": sp for k, sp in self.canvas_knobs.items()})
         self.knob_widgets.update({(f"avol_{ch}" if key == "vol" else f"afx_{ch}_{key}"): sp
                                   for (ch, key), sp in self.afx.items()})
+        self.knob_widgets.update({f"eq_{ch}_{band}": sp for (ch, band), sp in self.eq.items()})
         self.knob_widgets.update({f"macro_{n}": self.macro_rows[n - 1]["knob"]
                                   for n in range(1, MACRO_SLOTS + 1)})
         # the holds: a release handler next to the press, and the keys the
@@ -3060,7 +3734,7 @@ class Main(QMainWindow):
             self.actions[f"frag_{n}"] = lambda n=n: self._frag_hold(n, "midi", True)
         self.frag_combos = {"frag_div": self.frag_div, "frag_slice": self.frag_slice,
                             "frag_size": self.frag_size, "frag_rate": self.frag_rate}
-        # the effect settings (Audio FX tab): the menus join the combos read
+        # the effect settings (AudioFX tab): the menus join the combos read
         # as knobs (their actions below), the rest are knobs outright
         for ident, w in self.fxset.items():
             if isinstance(w, QComboBox):
@@ -3241,7 +3915,10 @@ class Main(QMainWindow):
             parts.append(f"      dsp {100 * st['load']:4.1f} %  peak {100 * st['peak']:4.0f} %  "
                          f"buf {st['buffer_ms']:.1f} ms  "
                          f"sync {st['delay_ms']:.0f} ms  late {st['late']}  "
-                         f"gap {st['gap_ms']:.1f} ms  xruns {st['dropped']}/{st['underruns']}")
+                         + (f"over {st['over']}  busiest {100 * st['use']:.0f} %  " if st.get("host") else "")
+                         + f"gap {st['gap_ms']:.1f} ms  xruns {st['dropped']}/{st['underruns']}"
+                         + (f"  glitches heard {st['loop']['glitches']}"
+                            if (st.get("loop") or {}).get("pair") else ""))
             song = la.song
             if song.loaded and song.state in ("playing", "paused"):
                 stems = "+".join(n[0] for n in song.stems if la.on.get(n, True)) or "none"
@@ -3328,9 +4005,11 @@ class Main(QMainWindow):
     def _build_params(self):
         tabs = QTabWidget()
         # built in this order: the Perform tab makes the voice switches the
-        # Audio FX tab's column heads link to, and the Video tab the widgets
+        # AudioFX tab's column heads link to, and the Video tab the widgets
         # the Perform tab reads
         self._mode_forms = []                   # the forms with song-only rows to mark
+        self.eq = {}                            # (channel, band) -> its dB box: the outputs' in the
+                                                # Settings tab, the racks' in the AudioFX grid
         general = self._tab_general()
         sections = self._tab_sections_layers()   # the drums form inside
         video = self._tab_video()
@@ -3340,10 +4019,11 @@ class Main(QMainWindow):
         tabs.addTab(sections, "Sections")
         tabs.addTab(self._tab_canvas(), "Canvas")
         tabs.addTab(video, "Video")
-        audio_fx = self._tab_audio_fx()  # built here, shown after Video FX
+        audio_fx = self._tab_audio_fx()  # built here, shown after VideoFX
         cycles = self._tab_cycles()  # built here, shown after Macros
-        tabs.addTab(self._tab_video_fx(), "Video FX")
-        tabs.addTab(audio_fx, "Audio FX")
+        tabs.addTab(self._tab_video_fx(), "VideoFX")
+        tabs.addTab(audio_fx, "AudioFX")
+        tabs.addTab(self._tab_mixer(), "Mixer")   # its strips come later (_mixer_fill)
         tabs.addTab(self._tab_lfo(), "LFO")
         scenes = self._tab_scenes()  # built here, shown after Macros
         tabs.addTab(self._tab_macros(), "Macros")
@@ -3685,7 +4365,7 @@ All three sit next to the program.</li>
         port, for a drum machine elsewhere (Bitwig over a loopMIDI cable) to
         play them; see the module note of gacha_audio.py."""
         # a plain widget with its title as a label, like the VST section of
-        # the Audio FX tab (a QGroupBox draws its title over the first row
+        # the AudioFX tab (a QGroupBox draws its title over the first row
         # under the app's stylesheet)
         box = QVBoxLayout()
         box.setContentsMargins(0, 4, 0, 0)
@@ -4602,6 +5282,9 @@ All three sit next to the program.</li>
                         and w not in m:
                     m[w] = ident
                     break
+        for fader, ident in self._mix_ids.items():        # the Mixer tab's faders: their
+            if ident in self.midi_items:                  # volumes' rows
+                m.setdefault(fader, ident)
         self._learn_map = m
         return m
 
@@ -5183,20 +5866,44 @@ All three sit next to the program.</li>
             grid.addWidget(lbl, r, 0)
             for c, ch in enumerate(channels):
                 lo = -1.0 if key in BIPOLAR else 0.0
-                sp = AfxSpin(minimum=lo, maximum=1.0, singleStep=0.05, decimals=2)
-                sp.setValue(default)
+                if key in PICKS:                           # a pick from a list: the decay echo's time
+                    sp = AfxPick([name for name, _v in DECAY_ECHO_TIMES])
+                else:
+                    sp = AfxSpin(minimum=lo, maximum=1.0, singleStep=0.05, decimals=2)
+                    sp.setValue(default)
+                    sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
                 sp.setToolTip(f"{ch}: {tip}")
-                sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
                 sp.valueChanged.connect(lambda v, ch=ch, key=key: self._apply_afx(ch, key, v))
                 if key in AT_SOURCE and ch == "live":      # the input through: no samples
                     sp.setEnabled(False)
                     sp.setToolTip("live: the input through has no samples to cut; the "
                                   "decay is the stems' and the voices'")
-                elif key == "decayrnd" and ch == LOOP:     # its hits keep its decay's length
+                elif key in ("decayrnd", "decayecho") and ch == LOOP:   # its hits keep its decay's length
                     sp.setEnabled(False)
-                    sp.setToolTip("loop: the decay random is the stems' and the voices'; "
-                                  "the loop's hits keep the length its decay gives them")
+                    sp.setToolTip("loop: the decay random and the decay echo are the stems' "
+                                  "and the voices'; the loop's hits keep the length its "
+                                  "decay gives them")
                 self.afx[(ch, key)] = sp
+                grid.addWidget(sp, r, c + 1)
+        # the EQ (gacha_fx.EQ_BANDS), under the volume: a row per band, in dB.
+        # The Mixer tab has the same three as faders for a finger, kept in self.eq
+        for r, (key, label, kind, hz, _q) in enumerate(EQ_BANDS, start=len(rows) + 1):
+            what = (f"a bell around {hz:g} Hz" if kind == "peak" else
+                    f"a shelf, {'below' if kind == 'lowshelf' else 'above'} {hz:g} Hz")
+            tip = (f"EQ, the {label} band ({what}): -{EQ_DB:g} to +{EQ_DB:g} dB, flat at 0, "
+                   "where the band is not run at all. After the effects, before the pan and "
+                   "the volume. The Mixer tab has it as a fader (the bars over a strip)")
+            lbl = QLabel(f"eq {label}")
+            lbl.setProperty("role", "sub")
+            lbl.setToolTip(tip)
+            grid.addWidget(lbl, r, 0)
+            for c, ch in enumerate(channels):
+                sp = QDoubleSpinBox(minimum=-EQ_DB, maximum=EQ_DB, singleStep=0.5, decimals=1)
+                sp.setValue(0.0)
+                sp.setToolTip(f"{ch}: {tip}")
+                sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
+                sp.valueChanged.connect(lambda v, ch=ch, key=key: self._apply_eq(ch, key, v))
+                self.eq[(ch, key)] = sp
                 grid.addWidget(sp, r, c + 1)
         grid.setColumnStretch(0, 0)
         for c in range(len(channels)):
@@ -5204,7 +5911,7 @@ All three sit next to the program.</li>
         return grid
 
     def _voice_header(self, v):
-        """A voice's column head in the Audio FX grid: the same switch as
+        """A voice's column head in the AudioFX grid: the same switch as
         the Perform tab's, lit while the voice is in."""
         b = QPushButton(VOICE_SHORT[v])
         b.setCheckable(True)
@@ -5219,7 +5926,7 @@ All three sit next to the program.</li>
     def _tab_audio_fx(self):
         """The racks as grids: a column per channel (the live input, the
         four stems and the looped file), then one per drum voice, a row per
-        effect plus the volume."""
+        effect plus the volume, then the three bands of the EQ."""
         self.afx = {}
 
         def plain(ch):
@@ -5242,8 +5949,8 @@ All three sit next to the program.</li>
         self.afx_focus.setToolTip("The channel the focused knob rows of the Controls tab "
                                   "act on; the focus buttons switch it from a controller")
         off_btn = QPushButton("all effects off")
-        off_btn.setToolTip("Every effect knob back to 0 and every decay to 1 (the samples "
-                           "whole); volumes stay")
+        off_btn.setToolTip("Every effect knob back to 0, every decay to 1 (the samples "
+                           "whole) and every decay echo off; volumes stay")
         off_btn.clicked.connect(self._afx_all_off)
         hint = self._info("0 = bypassed, small = a little on top of the dry sound, 1 = fully "
                       "wet; pitch is off in the middle. The decay is the other way round: "
@@ -5254,7 +5961,12 @@ All three sit next to the program.</li>
                       "that voice further. The decay random under it leaves that to "
                       "chance, in time: 0 nothing; higher, that share of the samples "
                       "(every one at 1) is cut short, each drawing at its start how "
-                      "short and again every time the loop comes round. The live rack "
+                      "short and again every time the loop comes round. The decay echo "
+                      "under that is a pick, not an amount: a sample the decay cuts very "
+                      "short (60 ms and under: the settings) is thrown into an echo at the "
+                      "picked time of the bar, each repeat quieter and darker, one echo "
+                      "at a time; until it has rung out the channel's other samples wait "
+                      "(or play on: the settings). The live rack "
                       "takes the live "
                       "input, the four stem racks take the section engine and any song "
                       "played (the stream opens at launch on the chosen output); the "
@@ -5282,6 +5994,420 @@ All three sit next to the program.</li>
         w = QWidget()
         w.setLayout(outer)
         return self._scrolling(w) if hasattr(self, "_scrolling") else w
+
+    # ---------- the Mixer tab ----------
+    def _tab_mixer(self):
+        """The Mixer tab's page, empty: _mixer_fill() puts the strips in once
+        every volume they stand for exists (the main one and the radio's are
+        built after the tabs)."""
+        self.mix_strips = {}
+        self.mix_page = MixPage()
+        self.mix_scroll = self._scrolling(self.mix_page)
+        return self.mix_scroll
+
+    def _mixer_fill(self):
+        """Every volume there is as a strip (MixStrip): a fader for a finger,
+        its level meter, its switches, its level in dB. Nothing here is a
+        new volume: each fader is the hand of a control that lives where it
+        always did (the Settings tab's input and output rows, the Radio
+        tab, the AudioFX grid's volume row, the Vol slider), the two
+        following each other, so the MIDI rows, the LFOs, the scenes and
+        the macros move the faders and a fader is saved as its control is.
+        The switches are the Perform tab's M and S and the inputs' on.
+
+        Two rows: the inputs, the racks' channels and the outputs, then the
+        drum voices, which sum into the drums channel. mix_strips keeps
+        them by name (the engine's METERS), for what comes later."""
+        strips = self.mix_strips
+        self._mix_meters = []                      # (place in the engine's levels, fader)
+        self._mix_ids = {}                         # fader -> its volume's row in the Controls tab
+
+        def strip(key, title, widget, ident, tip, linear=False):
+            s = MixStrip(title)
+            s.name.setToolTip(tip)
+            s.fader.setToolTip(
+                f"{tip}\n\nDrag anywhere in the well, up or down: the cap moves from where "
+                "it is, it never jumps to the finger. Shift with the mouse for fine steps, "
+                "the wheel for a hundredth. The lines are 0, -6, -12, -24 and -48 dB, for "
+                "the cap and for the meter behind it; the white line is the highest peak "
+                "of the last second and a half, red at full scale. Ctrl-click: learn a "
+                "MIDI control for it; Alt-click: forget it.")
+            self._mix_bind(s, widget, linear)
+            self._mix_meters.append((METERS.index(key), s.fader))
+            self._mix_ids[s.fader] = ident
+            strips[key] = s
+            return s
+
+        def group(title, members, tip=""):
+            lbl = QLabel(title)
+            lbl.setProperty("role", "sub")
+            lbl.setToolTip(tip)
+            row = QHBoxLayout()
+            row.setContentsMargins(0, 0, 0, 0)
+            row.setSpacing(MixPage.GAP)
+            for s in members:
+                row.addWidget(s)
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            col.addWidget(lbl)
+            col.addLayout(row, stretch=1)
+            return col
+
+        # the inputs: the interface's pairs and the radio, before the live rack
+        ins = []
+        for k, (name, r) in enumerate(zip(IN_NAMES, self.in_rows), 1):
+            s = strip(f"in{k}", name, r["vol"], f"in{k}_vol",
+                      f"Inputs {name} of the interface: the level heard and the level the "
+                      "takes record (the Settings tab's row). The meter is the pair as it "
+                      "comes in, before this fader and its switch: the level to set the "
+                      "interface's gain by.")
+            self._mix_mirror(s.add_switch("on", f"Inputs {name} heard, or not: the Settings "
+                                                "tab's tick; lit while on"), r["on"])
+            ins.append(s)
+        s = strip("radio", "radio", self.radio_vol, "radio_vol",
+                  "The radio's own level, before the live rack (the Radio tab's slider); "
+                  "the meter is the station at that level.")
+        b = s.add_switch("on", "The radio on or off, the Radio tab's button (key O); lit "
+                               "while a station is on")
+        b.setChecked(self.radio_btn.isChecked())
+        b.clicked.connect(lambda _=False, b=b: (self.radio_toggle(),
+                                                b.setChecked(self.radio_btn.isChecked())))
+        self.radio_btn.toggled.connect(b.setChecked)
+        ins.append(s)
+        # the racks' channels: each fader the volume row of the AudioFX grid
+        chans = []
+        for ch in CHANNELS + (LOOP,):
+            what = ("the tape's bus: the inputs with the tape and the radio, through the "
+                    "live rack; the meter after the A/B pedal, with the inputs that go "
+                    "straight into the mix" if ch == "live"
+                    else "the looped file, through its rack" if ch == LOOP
+                    else f"the {ch} of the section and of a song played, through their rack"
+                    + (" (the kit's bus: the voices below sum into it)" if ch == "drums" else ""))
+            s = strip(ch, ch, self.afx[(ch, "vol")], f"avol_{ch}",
+                      f"{ch}: {what}. The fader is the rack's volume (the AudioFX grid's "
+                      "last row); the meter is the channel as it goes into the mix.")
+            if ch in self.perf_stems:
+                self._mix_mirror(s.add_switch("M", f"mute the {ch}: the Perform tab's M; lit "
+                                                   "while out"), self.perf_stems[ch])
+                self._mix_mirror(s.add_switch("S", f"solo the {ch}: the Perform tab's S; lit "
+                                                   "while soloed"), self.perf_stem_solos[ch])
+            chans.append(s)
+        # the outputs: 3 and 4 (the Settings tab's rows), then the main pair
+        outs = []
+        for name, r in zip(OUT_NAMES, self.aux_rows):
+            s = strip(f"out{name}", f"out {name}", r["vol"], f"out{name}_vol",
+                      f"Output {name} of the interface: its own volume, under the main "
+                      "one. What it carries is the button under the fader (the Settings "
+                      "tab's menu). The meter is the output as the interface gets it, "
+                      "after its limiter.")
+            r["mix_btn"] = self._mix_sources(s, int(name), r)
+            outs.append(s)
+        self._aux_texts()                          # the two buttons say what they carry
+        outs.append(strip("main", "main", self.vol, "volume",
+                          "The main volume, outputs 1-2 (the Vol slider of the player bar); "
+                          "outputs 3 and 4 are under it too. The meter is outputs 1-2 as the "
+                          "interface gets them, after the limiter.", linear=True))
+        # the drum voices: each a rack of its own, summed into the drums channel
+        voices = []
+        for v in VOICES:
+            s = strip(v, VOICE_SHORT[v], self.afx[(v, "vol")], f"avol_{v}",
+                      f"{VOICE_LABELS[v]}: the volume of its own rack (the AudioFX grid's "
+                      "second table), before the drums channel; the meter is the voice as "
+                      "it goes into the kit's bus.")
+            self._mix_mirror(s.add_switch("M", f"mute the {VOICE_LABELS[v]}: the Perform "
+                                               "tab's M; lit while out"), self.perf_voices[v])
+            self._mix_mirror(s.add_switch("S", f"solo the {VOICE_LABELS[v]}: the Perform "
+                                               "tab's S; lit while soloed"), self.perf_solos[v])
+            voices.append(s)
+        hint = QLabel("drag anywhere in a strip, the cap moves from where it is  ·  the bars "
+                      "over a channel open its EQ  ·  the button under out 3 and out 4 picks "
+                      "what the output carries")
+        hint.setProperty("role", "sub")            # one faint line: the room is the EQ's
+        hint.setWordWrap(True)
+        hint.setToolTip(
+            "Every volume there is, as a fader. Each one is the control it always was (the "
+            "AudioFX grid, the Settings and Radio tabs, Vol), so whatever moves that (MIDI, "
+            "an LFO, a scene) moves it here too. Unity is the top; the number is dB under "
+            "it. The meters are peaks: inputs as they come in, channels as they go into the "
+            "mix, outputs as the interface gets them; they are measured only while this tab "
+            "is in view.")
+        page = self.mix_page
+        top = QHBoxLayout()
+        top.setContentsMargins(0, 0, 0, 0)
+        top.setSpacing(MixPage.GROUP_GAP)
+        top.addWidget(MixScale(ins[0].fader))
+        top.addLayout(group("inputs", ins, "The interface's input pairs and the radio"))
+        top.addLayout(group("channels", chans, "The racks' channels: the tape's bus, the "
+                                               "four stems and the loop"))
+        top.addLayout(group("outputs", outs, "Outputs 3 and 4, and the main pair"))
+        top.addStretch(1)
+        low = QHBoxLayout()
+        low.setContentsMargins(0, 0, 0, 0)
+        low.setSpacing(MixPage.GROUP_GAP)
+        low.addWidget(MixScale(voices[0].fader))
+        low.addLayout(group("drum voices, into the drums channel", voices,
+                            "The section's drums, one voice each, before the drums channel"))
+        side = QVBoxLayout()                       # beside the voices: the EQ in focus, the hint
+        side.setContentsMargins(0, 0, 0, 0)
+        side.setSpacing(8)
+        side.addWidget(self._mix_eq_panel(), stretch=1)
+        side.addWidget(hint)
+        low.addLayout(side, stretch=1)
+        self.mix_side = side
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(MixPage.MARGIN, MixPage.MARGIN, MixPage.MARGIN, MixPage.MARGIN)
+        outer.setSpacing(10)
+        outer.addLayout(top, stretch=1)
+        outer.addLayout(low, stretch=1)
+        page.set_strips(list(strips.values()), widest_row=(len(ins), len(chans), len(outs)))
+        self._mix_timer = QTimer(self)             # the meters, while the tab is in view
+        self._mix_timer.setInterval(33)
+        self._mix_timer.timeout.connect(self._mix_tick)
+        self.params_tabs.currentChanged.connect(self._mix_tab_changed)
+
+    def _mix_eq_panel(self):
+        """The EQ, in the Mixer tab: over the fader of everything that has
+        one (EQ_CHANNELS: every strip; the inputs, the racks, the outputs) three
+        small bars (MixEqBadge) say what its EQ does, and a press on them
+        opens it here, in one panel beside the drum voices: a fader for a
+        finger per band (EqFader: low, mid, high, flat half way up), the
+        curve they make (EqCurve) and a button that puts the three back to
+        flat. A rack opened is the focused channel of the AudioFX tab and
+        of the Controls tab's focus buttons, and the other way round: a
+        controller's focus button opens a channel's EQ, and the three
+        focused EQ knobs (eq_low, eq_mid, eq_high) play it. An input's or
+        an output's is the panel's alone (_eq_sel); the focus stays where
+        it was. The values live where they always do (self.eq: the AudioFX
+        grid's EQ rows, the Settings tab's for the inputs and the
+        outputs): the faders are their hands."""
+        strips = self.mix_strips
+        self.mix_eq_badges, self.eq_faders, self.eq_readouts = {}, {}, {}
+        self._eq_sel = self.afx_focus.currentText()    # whose EQ the panel shows
+        for ch in EQ_CHANNELS:
+            b = strips[ch].put_top(MixEqBadge())
+            b.setToolTip(f"The EQ of {self._eq_name(ch)}: low, mid, high, a bar up for a "
+                         "boost and down for a cut. Press to open it in the panel beside "
+                         "the drum voices" + ("." if ch in IO_EQ else
+                                              " (and to make this the focused channel)."))
+            b.pressed.connect(lambda ch=ch: self._eq_select(ch))
+            self.mix_eq_badges[ch] = b
+        panel = QFrame()
+        panel.setObjectName("info")
+        self.eq_title = QLabel("")
+        self.eq_title.setStyleSheet("font-size: 16px; font-weight: bold;")
+        flat = QPushButton("flat")
+        flat.setObjectName("mix")
+        flat.setFocusPolicy(Qt.NoFocus)
+        flat.setFixedSize(84, MixStrip.SWITCH_H)
+        flat.setToolTip("The three bands of this channel back to 0 dB: the EQ off, no "
+                        "filter run")
+        flat.clicked.connect(self._eq_flat)
+        head = QHBoxLayout()
+        head.setContentsMargins(0, 0, 0, 0)
+        head.addWidget(self.eq_title, stretch=1)
+        head.addWidget(flat)
+        body = QHBoxLayout()
+        body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(8)
+        for key, label, kind, hz, _q in EQ_BANDS:
+            f = EqFader()
+            f.setFixedWidth(84)
+            f.set_pos(0.5)
+            what = (f"a bell around {hz:g} Hz" if kind == "peak" else
+                    f"a shelf, {'below' if kind == 'lowshelf' else 'above'} {hz:g} Hz")
+            f.setToolTip(f"The {label} band, {what}: flat half way up, +{EQ_DB:g} dB at the "
+                         f"top, -{EQ_DB:g} at the bottom; a drag rests at flat near the middle. "
+                         "Drag anywhere in the well; Shift with the mouse for fine steps. "
+                         "Ctrl-click: learn a MIDI control for this band, of the focused "
+                         "channel while a rack is open, of the input or the output "
+                         "while one of those is.")
+            f.moved.connect(lambda pos, key=key: self._eq_moved(key, pos))
+            f.released.connect(self._eq_show)
+            name = QLabel(f"{label}  {hz / 1000:g}k" if hz >= 1000 else f"{label}  {hz:g}")
+            name.setAlignment(Qt.AlignCenter)
+            name.setProperty("role", "sub")
+            val = QLabel("0.0")
+            val.setAlignment(Qt.AlignCenter)
+            col = QVBoxLayout()
+            col.setContentsMargins(0, 0, 0, 0)
+            col.setSpacing(2)
+            col.addWidget(f, stretch=1)
+            col.addWidget(name)
+            col.addWidget(val)
+            body.addLayout(col)
+            self.eq_faders[key], self.eq_readouts[key] = f, val
+            self._mix_ids[f] = f"eq_{key}"             # the row a Ctrl-click learns (_eq_show)
+        self.eq_curve = EqCurve()
+        body.addWidget(self.eq_curve, stretch=1)
+        box = QVBoxLayout(panel)
+        box.setContentsMargins(10, 8, 10, 8)
+        box.setSpacing(6)
+        box.addLayout(head)
+        box.addLayout(body, stretch=1)
+        for (ch, _band), sp in self.eq.items():
+            sp.valueChanged.connect(lambda _v, ch=ch: self._eq_changed(ch))
+        self.afx_focus.currentTextChanged.connect(self._eq_select)
+        for ch in EQ_CHANNELS:
+            self._eq_changed(ch)
+        self._eq_show()
+        return panel
+
+    @staticmethod
+    def _eq_name(ch):
+        return VOICE_LABELS.get(ch) or OUT_EQ_LABELS.get(ch) or IN_EQ_LABELS.get(ch) or ch
+
+    def _eq_select(self, ch):
+        """The panel onto `ch`'s EQ. A rack: the AudioFX tab's focused
+        channel goes with it (and a change of that focus, from its combo
+        or a controller's focus button, lands here). An input or an
+        output: the panel alone."""
+        if ch not in EQ_CHANNELS:
+            return
+        self._eq_sel = ch
+        if ch in ALL_CHANNELS and self.afx_focus.currentText() != ch:
+            self.afx_focus.setCurrentText(ch)      # comes back here, the focus on it
+        else:
+            self._eq_show()
+
+    def _eq_gains(self, ch):
+        return {band: self.eq[(ch, band)].value() for band, *_ in EQ_BANDS}
+
+    def _eq_show(self, *_):
+        """The panel on the EQ it is open on (_eq_sel): its name, the three
+        faders (one under a finger stays with the finger), the numbers, the
+        curve, the lit frame on its strip, and the Controls row a Ctrl-click
+        on a fader learns: the focused channel's for a rack (the knob then
+        plays whichever rack is open), its own for an input or an output."""
+        ch = self._eq_sel
+        gains = self._eq_gains(ch)
+        self.eq_title.setText(f"EQ  ·  {self._eq_name(ch)}")
+        learn = getattr(self, "_learn_map", None)
+        for band, f in self.eq_faders.items():
+            g = gains[band]
+            if not f.held:
+                f.set_pos(0.5 + g / (2.0 * EQ_DB))
+            self.eq_readouts[band].setText(f"{g:+.1f}" if g else "0.0")
+            self._mix_ids[f] = f"eq_{ch}_{band}" if ch in IO_EQ else f"eq_{band}"
+            if learn is not None:
+                learn[f] = self._mix_ids[f]
+        self.eq_curve.set_gains(gains)
+        for c, b in self.mix_eq_badges.items():
+            b.set_selected(c == ch)
+
+    def _eq_changed(self, ch):
+        """A band of `ch` moved, by whatever hand (a fader, the grid, MIDI,
+        an LFO, a scene): its strip's bars, and the panel when it is open
+        on it."""
+        self.mix_eq_badges[ch].set_gains(self._eq_gains(ch).values())
+        if ch == self._eq_sel:
+            self._eq_show()
+
+    def _eq_moved(self, band, pos):
+        """A fader of the panel under the hand: that band of the EQ it is
+        open on, in dB (the fader itself rests at flat near its middle)."""
+        self.eq[(self._eq_sel, band)].setValue(round((pos - 0.5) * 2.0 * EQ_DB, 1))
+        self._arm_hide()                           # a finger is no mouse: the interface stays up
+
+    def _eq_flat(self):
+        for band, *_ in EQ_BANDS:
+            self.eq[(self._eq_sel, band)].setValue(0.0)
+
+    def _mix_bind(self, s, widget, linear=False):
+        """A strip's fader and the control it is the hand of (a slider or a
+        number box), each following the other. The fader's place is the
+        gain's square root (mix_pos): the control's own fraction where its
+        value is squared into the gain (the racks, the inputs, the radio,
+        outputs 3 and 4), that fraction's root for `linear` (the main
+        volume). Under a finger the cap stays with the finger; let go, it
+        sits where the control's steps put it."""
+        lo, hi = widget.minimum(), widget.maximum()
+        set_frac = self._frac_setter(widget)
+
+        def follow(*_):
+            f = (widget.value() - lo) / (hi - lo)
+            pos = math.sqrt(f) if linear else f
+            s.readout.setText(mix_db(pos))
+            if not s.fader.held:
+                s.fader.set_pos(pos)
+
+        def moved(pos):
+            set_frac(pos * pos if linear else pos)
+            self._arm_hide()                       # a finger is no mouse: the interface stays up
+
+        widget.valueChanged.connect(follow)
+        s.fader.moved.connect(moved)
+        s.fader.released.connect(follow)
+        follow()
+
+    def _mix_sources(self, s, o, r):
+        """What output `o` (3 or 4) carries, on its strip: a button in the
+        switches' row that opens the Settings tab's menu again, at a
+        finger's size. A tick per source of gacha_audio.AUX_SOURCES, the
+        main pair first, each one the Settings tab's own tick (the two
+        follow each other, so there is one choice, remembered as ever),
+        then the output's 'only there'. The menu stays open while its
+        ticks are set; _aux_texts() writes what the button says."""
+        btn = QPushButton("")
+        btn.setObjectName("mixpick")
+        btn.setFocusPolicy(Qt.NoFocus)
+        btn.setFixedHeight(MixStrip.SWITCH_H)
+        btn.setMinimumWidth(1)
+        menu = QMenu(btn)
+        menu.setProperty("role", "pick")
+
+        def tick(text, source, tip=""):
+            cb = QCheckBox(text)
+            cb.setProperty("role", "mixpick")
+            cb.setToolTip(tip)
+            self._mix_mirror(cb, source)
+            act = QWidgetAction(menu)              # a tick in the menu: it stays open
+            act.setDefaultWidget(cb)
+            menu.addAction(act)
+
+        for src in AUX_SOURCES:
+            tick(self._aux_label(src, o), r["ticks"][src])
+        menu.addSeparator()
+        tick("only there: out of outputs 1-2", r["only"], r["only"].toolTip())
+        btn.setMenu(menu)
+        return s.put(btn)
+
+    @staticmethod
+    def _mix_mirror(button, source):
+        """A strip's switch and the control it stands for (a lit button or a
+        tick), each following the other."""
+        button.setChecked(source.isChecked())
+        button.toggled.connect(source.setChecked)
+        source.toggled.connect(button.setChecked)
+
+    def _mix_shown(self):
+        """The Mixer tab is the one in view."""
+        tabs = getattr(self, "params_tabs", None)
+        return tabs is not None and tabs.currentWidget() is getattr(self, "mix_scroll", None)
+
+    def _mix_tab_changed(self, *_):
+        """The meters run while the Mixer tab is in view, and only then:
+        the engine measures them and the window reads them 30 times a
+        second; elsewhere neither costs a thing."""
+        on = self._mix_shown()
+        la = getattr(self, "through", None)
+        if la is not None:
+            la.meters = on
+        if on:
+            self._mix_timer.start()
+        else:
+            self._mix_timer.stop()
+            for _i, f in self._mix_meters:
+                f.rest()                           # no hold line left standing
+
+    def _mix_tick(self):
+        if not self.mix_page.isVisible():          # the interface is hidden: nothing to draw
+            return
+        la = getattr(self, "through", None)
+        lv = la.stats().get("levels") if la is not None and la.running else None
+        now = time.monotonic()
+        for i, f in self._mix_meters:
+            f.set_level(lv[i] if lv and i < len(lv) else 0.0, now)
 
     # ---------- effect settings ----------
     def _afx_settings(self):
@@ -5703,10 +6829,61 @@ All three sit next to the program.</li>
         else:
             rack.amounts[key] = float(v)
 
+    def _apply_eq(self, ch, band, v):
+        """A band of `ch`'s EQ, in dB, to the engine: a rack's, an output's
+        (gacha_audio.OUT_EQ: main, out3, out4) or an input's (IN_EQ: in1,
+        in2, in3, radio)."""
+        la = getattr(self, "through", None)
+        if la is None:
+            return
+        if ch in OUT_EQ:
+            la.out_eq[ch][band] = float(v)
+        elif ch in IN_EQ:
+            la.in_eq[ch][band] = float(v)
+        else:
+            la.racks[ch].eq[band] = float(v)
+
+    def _io_eq_changed(self, name, band, v):
+        """An input's or an output's EQ band: remembered with the audio
+        settings (it is the source's, the room's and the speakers', not a
+        scene's), and to the engine."""
+        self.settings.setValue(f"audio/eq_{name}_{band}", float(v))
+        self._apply_eq(name, band, v)
+
+    def _io_eq_boxes(self, name, label, where, whose):
+        """The three EQ boxes of an input or an output (`name` of IO_EQ), in
+        dB, as remembered: kept in self.eq with the racks', so the Mixer
+        tab's panel, the MIDI rows and the LFOs reach them the same way."""
+        boxes = []
+        for key, band, kind, hz, _q in EQ_BANDS:
+            sp = QDoubleSpinBox(minimum=-EQ_DB, maximum=EQ_DB, singleStep=0.5, decimals=1)
+            sp.setValue(self.settings.value(f"audio/eq_{name}_{key}", 0.0, type=float))
+            sp.setButtonSymbols(QAbstractSpinBox.NoButtons)
+            sp.setMinimumWidth(40)
+            what = (f"a bell around {hz:g} Hz" if kind == "peak" else
+                    f"a shelf, {'below' if kind == 'lowshelf' else 'above'} {hz:g} Hz")
+            sp.setToolTip(
+                f"EQ of {label}, the {band} band ({what}): -{EQ_DB:g} to +{EQ_DB:g} dB, flat "
+                f"at 0, where the band is not run at all; {where}. {whose}: remembered with "
+                "the audio settings, not carried by a scene. A fader in the Mixer tab, a "
+                "MIDI row and an LFO destination.")
+            sp.valueChanged.connect(lambda v, key=key: self._io_eq_changed(name, key, v))
+            self.eq[(name, key)] = sp
+            boxes.append(sp)
+        return boxes
+
+    def _eq_focused(self, band):
+        """x (0..1) -> the focused channel's EQ band, flat in the middle."""
+        def set_frac(x):
+            self._frac_setter(self.eq[(self.afx_focus.currentText(), band)])(x)
+        return set_frac
+
     def _push_afx(self):
         """Every knob of the grid into a freshly opened stream."""
         for (ch, key), sp in self.afx.items():
             self._apply_afx(ch, key, sp.value())
+        for (ch, band), sp in self.eq.items():
+            self._apply_eq(ch, band, sp.value())
 
     def _afx_all_off(self):
         for (ch, key), sp in self.afx.items():
@@ -6025,7 +7202,7 @@ All three sit next to the program.</li>
             "one, two or four bars, closing up to a bar line, cut short and opening from "
             "one, or held short between two, the stem whole again on the line (the drums "
             "mostly: the kit down to clicks and back); the knob itself is not moved, its "
-            "cell in the Audio FX grid shows the decay in force, and what you set on it "
+            "cell in the AudioFX grid shows the decay in force, and what you set on it "
             "still counts; in a pass without that ride it may raise a stem's decay random "
             "instead (that share of its samples cut short at random lengths: held, "
             "rising to a bar line or falling from one), the drums or the chops mostly; "
@@ -6056,7 +7233,7 @@ All three sit next to the program.</li>
         self.perf_auto_fx = QCheckBox("auto fx style")
         self.perf_auto_fx.setToolTip(
             "Every section that starts (and a song started through the racks) has the "
-            "four stems' racks (Audio FX tab: drums, layers, chops, events) reset and a "
+            "four stems' racks (AudioFX tab: drums, layers, chops, events) reset and a "
             "few knobs set for its feel: a reverb on the layers and a reverse delay on "
             "the chops for drone, dub echoes on the chops and the events for dub, a "
             "crusher on the chops for glitch, drive on the drums for gabber... drawn "
@@ -6080,7 +7257,7 @@ All three sit next to the program.</li>
         self.perf_auto_fx_drums = QCheckBox("auto fx drums")
         self.perf_auto_fx_drums.setToolTip(
             "The same for the drum voices' racks (kick, snare, hats, ride, the stutter, "
-            "the sub; the Audio FX tab's second grid): set, moved and thrown for the drum "
+            "the sub; the AudioFX tab's second grid): set, moved and thrown for the drum "
             "style, the kit's own (the stems' tick follows the feel; the two are one unless "
             "the Feel box says otherwise), as each section lands, a reverb on the snare, the "
             "snare into the echo "
@@ -6117,7 +7294,7 @@ All three sit next to the program.</li>
             "an overload one a lot, a build adds the roll into the drop. The M:C tab's "
             "values are the centre the moves come back to (read as each section is "
             "queued; the cells are never changed, but one the moves hold elsewhere lights up "
-            "showing what the box gets, as on the Audio FX grid, and a track's retrig "
+            "showing what the box gets, as on the AudioFX grid, and a track's retrig "
             "button turns blue and reads auto while an auto retrig runs), a cell an LFO "
             "holds is left alone, and the pitch is never touched (the box glides a CC "
             "jump into a portamento, and it sounded wrong). The moves run in the audio engine on the "
@@ -6446,7 +7623,7 @@ All three sit next to the program.</li>
             cb.setToolTip(f"mute the {VOICE_LABELS[v]} (Shift+F{i}): out on the quantize grid "
                           "while a section plays, lit while out; its MIDI notes stop with it "
                           "only with 'follow mutes' ticked in the MIDI out panel. A delay "
-                          "or a reverb on its rack (Audio FX tab) rings out after the "
+                          "or a reverb on its rack (AudioFX tab) rings out after the "
                           "mute. Every voice starts in at launch.")
             cb.toggled.connect(lambda muted, v=v: self._perf_voice(v, not muted))
             so = QPushButton("S")
@@ -7206,7 +8383,7 @@ All three sit next to the program.</li>
                 cb = QCheckBox(SCENE_GROUP_LABELS[g])
                 cb.setChecked(sc.ticks.get(g, True))
                 cb.setToolTip({
-                    "audio": "the twelve racks and their volumes, the main volume, the sync "
+                    "audio": "the racks, their volumes and their EQ, the main volume, the sync "
                              "delay, the A/B pedal, the burst length, the VST knobs and the "
                              "inserts bypass",
                     "voices": "the drum voices in or out, the solos, the stems, the quantize "
@@ -7313,6 +8490,7 @@ All three sit next to the program.</li>
         if g == "audio":
             return ([f"afx_{ch}_{k}" for ch in ALL_CHANNELS for k, *_ in AUDIO_FX]
                     + [f"avol_{ch}" for ch in ALL_CHANNELS]
+                    + [f"eq_{ch}_{k}" for ch in ALL_CHANNELS for k, *_ in EQ_BANDS]
                     + ["volume", "sync", "ab", "burst_len"]
                     + list(self.frag_combos) + ["frag_motion", "frag_pitch", "frag_speed",
                                                 "frag_repeats", "frag_shape", "frag_a",
@@ -7886,7 +9064,7 @@ All three sit next to the program.</li>
         self._show_clip(self._video_deck.pop(0))
 
     def _shader_pool(self):
-        """The shader files ticked in the Video FX tab, in list order (all of
+        """The shader files ticked in the VideoFX tab, in list order (all of
         them before that tab exists)."""
         on = getattr(self, "shader_on", {})
         return [p for p in shader_files() if p.stem not in on or on[p.stem].isChecked()]
@@ -8052,7 +9230,7 @@ All three sit next to the program.</li>
         self.through_on.setToolTip(
             "The live path of the show: the chosen input (the VHS grabber) "
             "joins the app's audio stream and reaches the output through the "
-            "live rack (Audio FX), alongside the section engine and songs. "
+            "live rack (AudioFX), alongside the section engine and songs. "
             "Two 256-frame buffers make about 11 ms plus the devices' own "
             "latency. With audio analysis on, the analysis listens to this "
             "input. Key A toggles it; the stream reopens with or without the "
@@ -8122,6 +9300,130 @@ All three sit next to the program.</li>
             "and the display. Adjust while watching a tape: mouths, cuts, "
             "hits. Changes live without a click. Typical: 60 to 150 ms.")
         self.through_sync.valueChanged.connect(self._through_sync_changed)
+        # the input pairs (gacha_audio.IN_MIX): the interface's first three,
+        # each with its switch, its level and the takes' and the tape's ticks
+        sv = self.settings.value
+        self.in_rows = []
+        for k, name in enumerate(IN_NAMES, 1):
+            on_d, _vol, takes_d, tape_d = IN_MIX[k - 1]
+            on = QCheckBox("on")
+            on.setChecked(sv(f"audio/in{k}_on", on_d, type=bool))
+            on.setToolTip(
+                f"Inputs {name} of the interface heard, or not. Off, the pair is silent "
+                "in the mix but a take still records it while its takes tick is on (a "
+                "record sampled with its fader down). Also a MIDI row. Remembered.")
+            vol = QSlider(Qt.Horizontal)
+            vol.setRange(0, 100)
+            vol.setValue(int(sv(f"audio/in{k}_vol", 100)))
+            vol.setMinimumWidth(60)
+            vol.setToolTip(
+                f"Level of inputs {name}, 0 to 100 %: unity at the top, the radio's "
+                "taper below it. It is the level heard and the level the takes record. "
+                "Also a MIDI row and an LFO destination. Remembered.")
+            takes = QCheckBox("takes")
+            takes.setChecked(sv(f"audio/in{k}_takes", takes_d, type=bool))
+            takes.setToolTip(
+                f"Ticked: a take (R) records inputs {name}, at the level set here, "
+                "summed with the other pairs ticked; whether the pair is on or not. "
+                "Remembered.")
+            tape = QCheckBox("with the tape")
+            tape.setChecked(sv(f"audio/in{k}_tape", tape_d, type=bool))
+            tape.setToolTip(
+                f"Ticked: inputs {name} are the tape, like the VHS deck: through the "
+                "live rack and the sync delay, under the A side of the A/B pedal, heard "
+                "by the audio analysis. Unticked: straight into the mix after the "
+                "pedal, dry and on time, always heard; the way for a drum machine that "
+                "plays the section's notes, which would otherwise fade out where the "
+                "pedal brings the section in and wait for the picture. Remembered.")
+            for key, w in (("on", on), ("takes", takes), ("tape", tape)):
+                w.toggled.connect(lambda v, k=k, key=key: self._in_mix_changed(k, key, bool(v)))
+            vol.valueChanged.connect(lambda v, k=k: self._in_mix_changed(k, "vol", int(v)))
+            eq = self._io_eq_boxes(
+                f"in{k}", f"inputs {name}",
+                "on the pair as it comes in, before its level: in what is heard, in the "
+                "takes and in what the analysis hears alike", "The source's sound")
+            self.in_rows.append({"on": on, "vol": vol, "takes": takes, "tape": tape, "eq": eq})
+        # outputs 3 and 4 (gacha_audio.AUX_SOURCES): what each one carries, in
+        # a menu of ticks that stays open, and whether that leaves outputs 1-2
+        self.aux_rows = []
+        for o in (3, 4):
+            btn = QToolButton()
+            btn.setProperty("role", "pick")          # a box like the menus beside it
+            btn.setPopupMode(QToolButton.InstantPopup)
+            btn.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
+            btn.setToolTip(
+                f"What output {o} of the interface carries, on an interface that has "
+                "one: tick any of the live bus, the drums, a single drum voice (the sub "
+                "for a subwoofer), the layers, the chops, the events, the loop and the "
+                "metronome's click. They are summed in mono, as they are in the mix "
+                "(after their racks and the F keys), under the main volume and a "
+                "limiter of the output's own. A voice alone is a live section's (a "
+                "generated song's kit is its drums stem, whole). The master's inserts "
+                "and the freeze are outputs 1-2's. The first tick, main, is not a part "
+                f"of the mix but all of it: output {o} plays the "
+                f"{'left' if o == 3 else 'right'} side of outputs 1-2 as they are, after "
+                "the inserts, the main volume and the limiter; ticked on outputs 3 and 4 "
+                "both, they are a second pair of outputs 1-2, with a volume of their own. "
+                "The same menu is on the output's strip in the Mixer tab. Remembered.")
+            menu = QMenu(btn)
+            menu.setProperty("role", "pick")
+            saved = set(str(sv(f"audio/out{o}", "") or "").split(","))
+            ticks = {}
+            for src in AUX_SOURCES:
+                cb = QCheckBox(self._aux_label(src, o))
+                cb.setChecked(src in saved)
+                cb.setStyleSheet("padding: 3px 14px 3px 8px;")
+                cb.toggled.connect(self._aux_changed)
+                act = QWidgetAction(menu)            # a tick in the menu: it stays open
+                act.setDefaultWidget(cb)
+                menu.addAction(act)
+                ticks[src] = cb
+            btn.setMenu(menu)
+            only = QCheckBox("only there")
+            only.setChecked(sv(f"audio/out{o}_only", False, type=bool))
+            only.setToolTip(
+                f"Ticked: what output {o} carries leaves outputs 1-2, it is heard on "
+                f"output {o} alone (the sub to a subwoofer and out of the main "
+                "speakers, the click to a headphone and off the PA). A drum voice sent "
+                "away leaves the kit's bus with it: its own rack still shapes it, the "
+                "drums rack does not. Unticked: a copy, outputs 1-2 are as ever. The "
+                "main pair, when the output carries it, is a copy either way. The "
+                "show recording's bus files stay whole either way; its master is "
+                "outputs 1-2. Remembered.")
+            only.toggled.connect(self._aux_changed)
+            vol = QSlider(Qt.Horizontal)
+            vol.setRange(0, 100)
+            vol.setValue(int(sv(f"audio/out{o}_vol", 100)))
+            vol.setMinimumWidth(60)
+            vol.setToolTip(
+                f"Volume of output {o}, 0 to 100 %: the output's own, under the main "
+                "volume and before the output's limiter; unity at the top, the inputs' "
+                "taper below it. Outputs 1-2 are not touched. Also a fader of the Mixer "
+                "tab, a MIDI row and an LFO destination. Remembered.")
+            vol.valueChanged.connect(lambda v, o=o: self._aux_vol_changed(o, int(v)))
+            self.aux_rows.append({"btn": btn, "ticks": ticks, "only": only, "vol": vol})
+        self._aux_texts()
+        # the outputs' EQ (gacha_audio.OUT_EQ): the racks' three bands on the
+        # main pair and on outputs 3 and 4, a number in dB each; the Mixer
+        # tab has them as faders (the bars over the out 3, out 4 and main
+        # strips)
+        items = []
+        for name in OUT_EQ:
+            items.append(("EQ (low mid high)  " if not items else "") + OUT_EQ_LABELS[name])
+            items += [(sp, 1) for sp in self._io_eq_boxes(
+                name, OUT_EQ_LABELS[name],
+                "after the master inserts, before the main volume and the limiter"
+                if name == "main" else
+                "before the output's own limiter; it shapes the main pair's copy too when "
+                "the output carries main (a boost on that copy has only the clip at full "
+                "scale after it)", "For the room and the speakers")]
+        self.out_eq_row = self._io_row(items)
+        # ...and the radio's (gacha_audio.IN_EQ; the pairs' are in their rows)
+        self.radio_eq_row = self._io_row(
+            ["radio", "eq"] + [(sp, 1) for sp in self._io_eq_boxes(
+                "radio", "the radio",
+                "at the radio's own level, before it joins the tape's mix (the live rack, "
+                "the A side of the pedal, the takes)", "The station's sound")] + [(QWidget(), 6)])
         self.through_status = QLabel("")
         self.through_status.setProperty("role", "sub")
         for combo in (self.through_out, self.through_in, self.through_block, self.through_sr):
@@ -8198,6 +9500,11 @@ All three sit next to the program.</li>
                                               ("block", self.through_block),
                                               ("rate", self.through_sr),
                                               ("", self.through_excl)]))
+        self.aux_row = self._io_row(
+            [w for o, r in zip((3, 4), self.aux_rows)
+             for w in (f"output {o}", (r["btn"], 2), r["only"], (r["vol"], 1))])
+        form.addRow("", self.aux_row)
+        form.addRow("", self.out_eq_row)
         form.addRow("", self.through_status)
         self.rt_btn = QPushButton("test round-trip")
         self.rt_btn.setToolTip(
@@ -8214,10 +9521,80 @@ All three sit next to the program.</li>
         self.rt_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
         self.rt_lbl = QLabel("")
         self.rt_lbl.setProperty("role", "sub")
-        form.addRow("Audio input", self._row([("", self.through_on), ("", self.rt_btn),
-                                              ("", self.rt_lbl)]))
+        # the glitch test (gacha_glitch): a tone in the mix's place, the
+        # stalls counted, the inputs listened to for it; and the driver's
+        # margin measured, after which a late is a click
+        self.gt_btn = QPushButton("glitch test")
+        self.gt_btn.setCheckable(True)
+        self.gt_btn.setToolTip(
+            "Is the stream glitching? Music made of clicks cannot say. While this is on, "
+            f"a steady {GLITCH_HZ:.0f} Hz tone goes out on every output in the place of the mix, at "
+            "-20 dBFS under the main volume, and the engine goes on making the whole mix "
+            "as before, unheard: start a section, put the racks and the plugins on, play "
+            "the set, the load is the show's and a dropped or late buffer is a click in "
+            "the tone that nobody can miss. The line under this row counts meanwhile, "
+            "since the test began: over (buffers handed back after their period had "
+            "ended), late (those past the driver's own margin: 1.0 period until it is "
+            "measured, then a late is a click), busiest (the worst buffer, its wait and "
+            "its work as a share of the period) and the longest gap between two "
+            "buffers. With the live input on, every input is listened to for the tone: "
+            "on an interface with a loopback pair (a MOTU M series: inputs 7-8), or with "
+            "an output patched into an input, the line names the input and counts the "
+            "glitches heard there, a break in the wave as a machine hears it, so a test "
+            "can run for an hour unattended. The takes and the show recording go on with "
+            "the mix, not the tone. Off again: the mix fades back.")
+        self.gt_btn.toggled.connect(self._glitch_toggle)
+        self.gt_measure = QPushButton("measure margin")
+        self.gt_measure.setEnabled(False)
+        self.gt_measure.setToolTip(
+            "How late may a buffer be before this driver breaks the sound? With the "
+            "glitch test on and the tone heard at an input, this holds single blocks "
+            "back on purpose, longer and longer (0.6 to 3.5 periods, a dozen seconds, "
+            "the tone clicks: that is the point), listens for which ones broke the wave, "
+            "and keeps the figure in between as the driver's margin for this device, "
+            "rate and block size. From then on late counts only the stalls past it, the "
+            "ones that are heard; over keeps counting every missed deadline, and the "
+            "test's own counts start again, without the stalls made here. A MOTU M6 at "
+            "128 frames and 48 kHz measures 2.1 to 2.2 periods. Remembered.")
+        self.gt_measure.clicked.connect(self._glitch_measure)
+        self.gt_red = QCheckBox("red on a glitch")
+        self.gt_red.setChecked(self.settings.value("audio/glitch_red", True, type=bool))
+        self.gt_red.setToolTip(
+            "The sound itself, watched while the show plays, with no tone and no timing "
+            "in it: on an interface with a loopback pair (a MOTU M series returns "
+            "outputs 1-2 on inputs 7-8) the engine holds every block it handed to the "
+            "driver against the copy that comes back, sample for sample. A block that "
+            "differs is a break in the sound as it left the machine, a buffer dropped, "
+            "played twice or late: counted in the status line above (loopback 7-8: "
+            "clean, or its glitches), written to the log with its time, and with this "
+            "ticked the interface turns red for three seconds (not while it is hidden "
+            "over the picture). The stalls made by measure margin turn it red too, "
+            "which shows it working, and are not counted. It needs the live input on "
+            "and Gacha alone on the interface's outputs 1-2: another program playing "
+            "there, or Windows' own sounds, is seen as other sound and not counted "
+            "while it lasts, though one shorter than a second would pass for a glitch. "
+            "Silence is not judged. Remembered.")
+        self.gt_red.toggled.connect(lambda on: self.settings.setValue("audio/glitch_red", on))
+        self._lw_seen = (0, 0)                   # the glitches and the made stalls already shown
+        for b in (self.gt_btn, self.gt_measure):
+            b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+            b.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        self.gt_lbl = QLabel("")
+        self.gt_lbl.setProperty("role", "sub")
+        self.gt_lbl.setWordWrap(True)
+        self.gt_lbl.setVisible(False)
+        self._gt_cal, self._gt_text, self._gt_hold = None, "", 0.0
+        form.addRow("Audio input", self.through_on)
+        form.addRow("", self._io_row([self.rt_btn, self.gt_btn, self.gt_measure, self.gt_red,
+                                      (self.rt_lbl, 1)]))
+        form.addRow("", self.gt_lbl)
         form.addRow("", self._row([("device", self.through_in),
                                    ("sync", self.through_sync)]))
+        for name, r in zip(IN_NAMES, self.in_rows):
+            r["row"] = self._io_row([f"inputs {name}", r["on"], "level", (r["vol"], 3),
+                                     r["takes"], r["tape"], "eq"] + [(sp, 1) for sp in r["eq"]])
+            form.addRow("", r["row"])
+        form.addRow("", self.radio_eq_row)
         form.addRow("Video input", self._row([("device", self.video_in),
                                               ("mode", self.video_in_mode)]))
         form.addRow("", self._row([("second", self.video_in2),
@@ -9053,7 +10430,7 @@ All three sit next to the program.</li>
                                        singleStep=0.5, decimals=2, suffix=" s")
         self.fade_out.setValue(0.03)
         self.fade_out.setToolTip("Default 0.03 s is only a click guard so "
-                                 "the outro stays loopable in the Mixer")
+                                 "the outro stays loopable in the Arrange tab")
         form.addRow("Fades", self._row([("in", self.fade_in),
                                         ("out", self.fade_out)]))
 
@@ -9406,7 +10783,7 @@ All three sit next to the program.</li>
     def _render_final(self):
         n = self.arrangement.count()
         if n == 0:
-            self.log.appendPlainText("mixer: arrangement is empty")
+            self.log.appendPlainText("arrange: arrangement is empty")
             return
         sr = 44100
         fade = int(0.03 * sr)       # 30 ms equal-power crossfade at each seam
@@ -9470,6 +10847,27 @@ All three sit next to the program.</li>
                 lbl.setProperty("role", "sub")
                 box.addWidget(lbl)
             box.addWidget(widget, stretch=1)
+        w = QWidget()
+        w.setLayout(box)
+        return w
+
+    @staticmethod
+    def _io_row(items):
+        """A row of the live I/O with its widgets at their own widths: a
+        text is a small label, a widget itself, (widget, n) takes n shares
+        of the spare width."""
+        box = QHBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(8)
+        for it in items:
+            if isinstance(it, str):
+                lbl = QLabel(it)
+                lbl.setProperty("role", "sub")
+                box.addWidget(lbl)
+            elif isinstance(it, tuple):
+                box.addWidget(it[0], stretch=it[1])
+            else:
+                box.addWidget(it)
         w = QWidget()
         w.setLayout(box)
         return w
@@ -9799,7 +11197,7 @@ All three sit next to the program.</li>
         lbl.setProperty("role", "sub")
         lbl.setToolTip("The loop sign before a name loops that file on the clock's bar, its "
                        "sound brought to the clock's tempo (the number beside the sign is the "
-                       "file's own): one loop at a time, through the loop rack of the Audio FX "
+                       "file's own): one loop at a time, through the loop rack of the AudioFX "
                        "tab, not under the A/B pedal. It starts and stops with the clock "
                        "(Shift+N). Ctrl+L loops the selected file, Ctrl+. and Ctrl+, step "
                        "through its folder on the bar.")
@@ -10412,7 +11810,7 @@ All three sit next to the program.</li>
         self.radio_btn.setToolTip(
             "The radio on or off (key O, a MIDI button in the Controls tab). On: the "
             "row selected here, or with none the station last tuned in. It is the tape "
-            "of the show: it plays through the live rack (Audio FX tab, the live "
+            "of the show: it plays through the live rack (AudioFX tab, the live "
             "column: its effects and its volume), it is the A side of the A/B pedal "
             "against the section on B, R records takes from it with their pre-roll, "
             "and the audio analysis reads its tempo and root. With the hardware live "
@@ -12100,7 +13498,7 @@ All three sit next to the program.</li>
         """Auto fx: the racks of the ticked groups (the four stems, the
         drum voices; `only` one of them) cleared, then each group's style's
         plan (gacha_autofx.plan; `styles` {group: style} as _auto_fx_styles
-        gives it, or one name for both) onto their knobs in the Audio FX
+        gives it, or one name for both) onto their knobs in the AudioFX
         grids, so the racks take it and the grids show it, its LFOs into
         free slots, its moves onto the loop clock. The live input's rack
         is left alone, a group not redrawn keeps what it has, and a knob
@@ -12196,7 +13594,7 @@ All three sit next to the program.</li>
                          else float(getattr(self._perf_playing, "bars", 8) or 8))
 
     def _auto_fx_show(self):
-        """The moves the engine runs, on the Audio FX grid: each cell a
+        """The moves the engine runs, on the AudioFX grid: each cell a
         move is on shows its amount, lit (the knob's value untouched)."""
         la = self.through
         vals = {}
@@ -12315,7 +13713,7 @@ All three sit next to the program.</li>
     MC_RT_HOLD_S = 0.3             # an auto retrig's button stays lit at least this long
 
     def _auto_mc_show(self):
-        """What auto fx m:c holds the box at, on the M:C tab, as the Audio FX
+        """What auto fx m:c holds the box at, on the M:C tab, as the AudioFX
         grid shows its moves: a cell whose knob it holds at another value
         than the cell's own shows that value, lit (a switch lit full when
         held on, outlined when held off), the cell's value untouched; a
@@ -13259,6 +14657,91 @@ All three sit next to the program.</li>
         if self.through is not None:
             self.through.delay_ms = ms
 
+    def _in_mix(self):
+        """The input rows as the engine's in_mix (gacha_audio.IN_MIX): per
+        pair (on, volume, takes, tape), the volume the slider's square
+        (the radio's taper, unity at the top)."""
+        return tuple((r["on"].isChecked(), (r["vol"].value() / 100.0) ** 2,
+                      r["takes"].isChecked(), r["tape"].isChecked()) for r in self.in_rows)
+
+    def _in_mix_changed(self, k, key, value):
+        """A switch, a level or a tick of input pair `k` (1..): remembered,
+        and the whole mix to the engine, which ramps to it."""
+        self.settings.setValue(f"audio/in{k}_{key}", value)
+        la = getattr(self, "through", None)
+        if la is not None:
+            la.in_mix = self._in_mix()
+
+    def _aux(self):
+        """Outputs 3 and 4 as the engine's (aux, aux_only): the sources
+        ticked for each, and whether they leave outputs 1-2 for it."""
+        return (tuple(tuple(s for s in AUX_SOURCES if r["ticks"][s].isChecked())
+                      for r in self.aux_rows),
+                tuple(r["only"].isChecked() for r in self.aux_rows))
+
+    @staticmethod
+    def _aux_label(src, o):
+        """A source as output `o`'s menus name it: the main pair with the
+        side of it this output plays."""
+        if src == AUX_MAIN:
+            return f"{AUX_LABELS[src]} (the {'left' if o == 3 else 'right'} side)"
+        return AUX_LABELS[src]
+
+    def _aux_texts(self):
+        """Each output's button says what it carries, the Settings tab's in
+        full, the one on its strip in the Mixer tab in a word."""
+        for o, r in zip((3, 4), self.aux_rows):
+            names = [AUX_SHORT[s] for s in AUX_SOURCES if r["ticks"][s].isChecked()]
+            text = ", ".join(names) if names else "nothing"
+            r["btn"].setText(text if len(text) <= 36 else f"{len(names)} sources")
+            b = r.get("mix_btn")
+            if b is not None:
+                b.setText(names[0] if len(names) == 1 else f"{len(names)} src" if names
+                          else "none")
+                only = r["only"].isChecked() and any(n != AUX_SHORT[AUX_MAIN] for n in names)
+                b.setToolTip(f"What output {o} carries: {text}"
+                             + (", out of outputs 1-2" if only else "")
+                             + ". Press to choose: a tick per source (the menu stays open), "
+                             "main for the same as outputs 1-2, and whether what it carries "
+                             "leaves outputs 1-2. The Settings tab's menu, here.")
+
+    def _aux_changed(self, *_):
+        aux, only = self._aux()
+        for o, srcs, flag in zip((3, 4), aux, only):
+            self.settings.setValue(f"audio/out{o}", ",".join(srcs))
+            self.settings.setValue(f"audio/out{o}_only", flag)
+        self._aux_texts()
+        la = getattr(self, "through", None)
+        if la is not None:
+            la.aux, la.aux_only = aux, only
+
+    def _aux_gain(self):
+        """Outputs 3 and 4's volumes as the engine's aux_gain: each slider's
+        square (the inputs' taper, unity at the top)."""
+        return tuple((r["vol"].value() / 100.0) ** 2 for r in self.aux_rows)
+
+    def _aux_vol_changed(self, o, value):
+        """The volume of output `o` (3 or 4): remembered, and both to the
+        engine, which ramps to them."""
+        self.settings.setValue(f"audio/out{o}_vol", value)
+        la = getattr(self, "through", None)
+        if la is not None:
+            la.aux_gain = self._aux_gain()
+
+    def _io_widths(self, n_in, n_out):
+        """The rows of what the open device lacks greyed: an input pair past
+        its inputs, outputs 3 and 4 on a device of two; their strips in the
+        Mixer tab with them."""
+        for k, r in enumerate(self.in_rows):
+            has = k == 0 or n_in >= 2 * (k + 1)
+            r["row"].setEnabled(has)
+            self.mix_strips[f"in{k + 1}"].setEnabled(has)
+        self.aux_row.setEnabled(n_out >= 4)
+        for name in OUT_NAMES:
+            self.mix_strips[f"out{name}"].setEnabled(n_out >= 4)
+            for band, *_ in EQ_BANDS:
+                self.eq[(f"out{name}", band)].setEnabled(n_out >= 4)
+
     def _refresh_through_devices(self):
         """Hardware devices pedalboard can open, the grabber preselected."""
         apis = audio_apis()
@@ -13329,6 +14812,249 @@ All three sit next to the program.</li>
         self.rt_lbl.setText(r["msg"])
         self.log.appendPlainText(f"audio: round-trip test: {r['msg']}")
 
+    # ---- the sound watched (gacha_glitch.LoopWatch): the status, the log, the red
+    GLITCH_RED_MS = 3000                             # how long the interface stays red
+
+    def _watch_show(self, s):
+        """From the poll: the loop watch's part of the status line (""
+        while no loopback copy has ever been found), and what is new
+        since the last look: a glitch into the log and the interface red,
+        a stall made on purpose red only."""
+        lw = s.get("loop") or {}
+        heard, made = int(lw.get("glitches") or 0), int(lw.get("made") or 0)
+        seen, seen_made = self._lw_seen
+        self._lw_seen = (heard, made)                # (a new stream starts from nothing again)
+        pair = lw.get("pair")
+        if not pair:
+            return ""
+        if heard > seen:
+            self.log.appendPlainText(
+                f"audio: glitch heard at {time.strftime('%H:%M:%S')} on the loopback (inputs {pair}-"
+                f"{pair + 1}): {heard} so far  ·  late {s.get('late', 0)}  over {s.get('over', 0)}  "
+                f"busiest {s.get('use', 0.0):.0%}")
+        if heard > seen or made > seen_made:
+            self._glitch_red()
+        state = lw.get("state")
+        if state == "other":
+            what = "other sound on outputs 1-2, not watching"
+        elif heard:
+            age = lw.get("age")
+            ago = "" if age is None else (f", the last {age:.0f} s ago" if age < 120
+                                          else f", the last {age / 60:.0f} min ago")
+            what = f"{heard} glitch{'es' if heard != 1 else ''}{ago}"
+        else:
+            what = "clean"
+        return f"loopback {pair}-{pair + 1}: {what}"
+
+    def _glitch_red(self):
+        """The interface red for a moment: a veil over the window, the
+        mouse through it. Not while the interface is hidden over the
+        picture, nor with the tick off."""
+        if not self.gt_red.isChecked() or not self.ui.isVisible():
+            return
+        veil = getattr(self, "_red_veil", None)
+        if veil is None:
+            veil = self._red_veil = QWidget(self)
+            veil.setAttribute(Qt.WA_TransparentForMouseEvents)
+            veil.setAttribute(Qt.WA_StyledBackground, True)
+            veil.setStyleSheet("background: rgba(235, 0, 0, 125);")
+            self._red_timer = QTimer(self)
+            self._red_timer.setSingleShot(True)
+            self._red_timer.timeout.connect(veil.hide)
+        central = self.centralWidget()
+        veil.setGeometry(central.geometry() if central is not None else self.rect())
+        veil.show()
+        veil.raise_()
+        self._red_timer.start(self.GLITCH_RED_MS)
+
+    # ---- the glitch test (gacha_glitch): the tone, the counts, the margin
+    GT_HOLDS = tuple(round(0.6 + 0.1 * i, 1) for i in range(30))   # periods a block is held, in turn
+
+    def _margin_key(self):
+        """The driver's margin belongs to a device at a rate and a block size."""
+        return "|".join((self.through_api.currentText(), str(self.through_out.currentData() or ""),
+                         self.through_sr.currentText(), self.through_block.currentText()))
+
+    def _margin(self):
+        """The margin measured for the stream as chosen, in periods; 1.0
+        while there is none (every missed deadline then counts as late)."""
+        try:
+            return max(1.0, float(json.loads(self.settings.value("audio/margins", "{}") or "{}")
+                                  .get(self._margin_key(), 1.0)))
+        except (ValueError, TypeError, AttributeError):
+            return 1.0
+
+    def _glitch_say(self, text):
+        self.gt_lbl.setText(text)
+        self.gt_lbl.setVisible(bool(text))
+
+    def _glitch_toggle(self, on):
+        """The glitch test on or off: the tone in the mix's place."""
+        la = self.through
+        if on and (la is None or not la.running):
+            self.gt_btn.blockSignals(True)
+            self.gt_btn.setChecked(False)
+            self.gt_btn.blockSignals(False)
+            self._glitch_say("the audio output is not open")
+            return
+        if la is not None:
+            la.glitch.on = bool(on)
+        self.gt_measure.setEnabled(bool(on))
+        self.rt_btn.setEnabled(not on)               # the round trip's burst would not get out
+        self._gt_cal = None
+        if on:
+            self._gt_text = ""
+            self._glitch_say("tone on...")
+            self.log.appendPlainText(f"audio: glitch test on: a {GLITCH_HZ:.0f} Hz tone in the mix's place")
+        elif self._gt_text:
+            self._glitch_say("test over  ·  " + self._gt_text)
+            self.log.appendPlainText("audio: glitch test over: " + self._gt_text)
+
+    def _glitch_reset(self):
+        """The stream is going: the test with it."""
+        self._gt_cal = None
+        if self.gt_btn.isChecked():
+            self.gt_btn.blockSignals(True)
+            self.gt_btn.setChecked(False)
+            self.gt_btn.blockSignals(False)
+            self.gt_measure.setEnabled(False)
+            self.rt_btn.setEnabled(True)
+            if self._gt_text:
+                self._glitch_say("test over (the stream reopened)  ·  " + self._gt_text)
+
+    def _glitch_text(self, st):
+        """The test's line: how long, what the timing counted, what was heard."""
+        m, s = divmod(int(st["secs"]), 60)
+        parts = [f"tone {m}:{s:02d}"]
+        if st["timed"]:
+            margin = (f"past the margin, {st['limit']:.1f} periods: clicks" if st["limit"] > 1.0
+                      else "margin not measured: any missed deadline")
+            parts += [f"late {st['late']} ({margin})", f"over {st['over']}",
+                      f"busiest {st['use']:.0%}", f"longest gap {st['gap_ms']:.1f} ms"]
+        if st["xruns"] or not st["timed"]:
+            parts.append(f"xruns {st['xruns']}")
+        if st["heard"] is not None:
+            n = st["glitches"]
+            parts.append(f"heard on input {st['heard']}: "
+                         + ("clean" if not n else f"{n} glitch{'es' if n != 1 else ''}"))
+        elif st["inputs"]:
+            parts.append("not heard at an input: by ear only")
+        else:
+            parts.append("live input off: by ear only")
+        return "  ·  ".join(parts)
+
+    def _glitch_show(self, la):
+        """From the poll, five times a second while the test is on."""
+        st = la.test_state()
+        if st is None:
+            return
+        self._gt_text = self._glitch_text(st)
+        cal = self._gt_cal
+        if time.monotonic() < self._gt_hold:             # a verdict just given stays up a moment
+            return
+        if cal is not None:
+            self._glitch_say(f"measuring the driver's margin, stall {min(cal['i'] + 1, len(self.GT_HOLDS))} "
+                             f"of up to {len(self.GT_HOLDS)}...  ·  " + self._gt_text)
+        else:
+            self._glitch_say(self._gt_text)
+
+    def _glitch_measure(self):
+        """Measure the driver's margin: blocks held back longer and
+        longer, the tone listened to for the ones that broke it."""
+        la = self.through
+        st = la.test_state() if la is not None and la.running else None
+        if st is None or not self.gt_btn.isChecked():
+            return
+        if st["heard"] is None or not st["timed"]:
+            self._glitch_say("the margin can only be measured with the tone heard at an input, on a "
+                             "driver that calls the app (ASIO): tick the live input, and use an "
+                             "interface's loopback pair or patch an output into an input  ·  "
+                             + self._gt_text)
+            return
+        self._gt_cal = {"i": 0, "rows": [], "wait": None, "tries": 0}
+        self.gt_measure.setEnabled(False)
+        self._glitch_measure_step()
+
+    def _glitch_measure_step(self):
+        cal, la = self._gt_cal, self.through
+        if cal is None:
+            return
+        st = la.test_state() if la is not None and la.running else None
+        if st is None or st["heard"] is None or not self.gt_btn.isChecked():
+            self._gt_cal = None                          # the test went, or the tone was lost
+            self.gt_measure.setEnabled(self.gt_btn.isChecked())
+            self._glitch_say("margin not measured: the tone was lost  ·  " + self._gt_text)
+            return
+        if cal["wait"] is not None:
+            made, heard = cal["wait"]
+            if st["stalled"][0] <= made:                 # not taken yet: a moment more
+                cal["tries"] += 1
+                if cal["tries"] > 20:
+                    self._gt_cal = None
+                    self.gt_measure.setEnabled(True)
+                    self._glitch_say("margin not measured: the engine did not answer  ·  " + self._gt_text)
+                    return
+                QTimer.singleShot(100, self._glitch_measure_step)
+                return
+            cal["rows"].append((float(st["stalled"][1]), st["glitches"] > heard))
+            cal["wait"], cal["i"] = None, cal["i"] + 1
+        rows = cal["rows"]
+        if cal["i"] >= len(self.GT_HOLDS) or (len(rows) >= 5 and all(g for _u, g in rows[-5:])):
+            self._glitch_measured()
+            return
+        cal["wait"], cal["tries"] = (st["stalled"][0], st["glitches"]), 0
+        la.stall = self.GT_HOLDS[cal["i"]]
+        QTimer.singleShot(450, self._glitch_measure_step)
+
+    @staticmethod
+    def _margin_from(rows):
+        """The margin out of [(use, broke)]: the use that parts the stalls
+        that left the sound whole from those that broke it with the
+        fewest on the wrong side (a glitch of the machine's own in the
+        middle of the run is one such), halfway between its neighbours.
+        (margin, whole up to, broken from); margin None when no stall
+        broke it."""
+        whole = sorted(u for u, g in rows if not g)
+        broke = sorted(u for u, g in rows if g)
+        if not broke:
+            return None, (whole[-1] if whole else None), None
+        if not whole:
+            return 1.0, None, broke[0]
+        uses = sorted(u for u, _g in rows)
+        cuts = [(a + b) / 2.0 for a, b in zip(uses, uses[1:])] + [uses[0] - 0.05, uses[-1] + 0.05]
+        best = min(cuts, key=lambda c: (sum(1 for u in whole if u > c) + sum(1 for u in broke if u < c),
+                                        abs(c - (whole[-1] + broke[0]) / 2.0)))
+        lo = max((u for u in whole if u < best), default=None)
+        hi = min((u for u in broke if u > best), default=None)
+        return max(1.0, best), lo, hi
+
+    def _glitch_measured(self):
+        """The run is over: the margin kept for this device, rate and block, and handed to the engine."""
+        cal, la = self._gt_cal, self.through
+        self._gt_cal = None
+        self.gt_measure.setEnabled(self.gt_btn.isChecked())
+        margin, lo, hi = self._margin_from(cal["rows"])
+        n = len(cal["rows"])
+        if margin is None:
+            text = (f"no margin found: the sound stayed whole through {n} stalls of up to "
+                    f"{lo:.1f} periods; late keeps counting from {self._margin():.1f}")
+        else:
+            try:
+                saved = json.loads(self.settings.value("audio/margins", "{}") or "{}")
+            except ValueError:
+                saved = {}
+            saved[self._margin_key()] = round(margin, 2)
+            self.settings.setValue("audio/margins", json.dumps(saved))
+            if la is not None:
+                la.set_margin(float(margin))             # ...and the test's counts start again
+            text = (f"margin {margin:.1f} periods ({n} stalls: whole "
+                    + (f"up to {lo:.2f}" if lo is not None else "never")
+                    + (f", broken from {hi:.2f}" if hi is not None else "")
+                    + "): from here on a late is a click, and the counts start again")
+        self.log.appendPlainText(f"audio: glitch test: {text}")
+        self._glitch_say(text + "  ·  " + self._gt_text)
+        self._gt_hold = time.monotonic() + 6.0           # the verdict stays up a moment
+
     def _toggle_through(self, on):
         """A: the live input joins the stream, or leaves it."""
         self._reopen_stream()
@@ -13369,6 +15095,7 @@ All three sit next to the program.</li>
             self._through_timer.stop()
             if self._show_rec is not None:
                 self._show_record_stop()               # its files closed before the stream goes
+            self._glitch_reset()                       # the glitch test goes with its stream
             self.through.stop()
             self.through = None
             self._loop_reset()                         # the loop went with its engine
@@ -13395,6 +15122,11 @@ All three sit next to the program.</li>
         self._push_voices(self.through)
         self._push_afx()
         self._push_engine_sets()
+        self.through.in_mix = self._in_mix()
+        self.through.aux, self.through.aux_only = self._aux()
+        self.through.aux_gain = self._aux_gain()
+        self.through.meters = self._mix_shown()        # the Mixer tab in view: its meters
+        self.through.set_margin(self._margin())        # the driver's margin, if it was measured
         self.through.inserts = self.inserts
         self._midi_out_apply()
         self.through.start()
@@ -13435,18 +15167,37 @@ All three sit next to the program.</li>
             db = lambda p: f"{20 * math.log10(max(p, 1e-5)):.0f} dB"
             tag = "in" if la.in_name else "radio" if self._radio_station is not None else ""
             src = f"{tag} {db(s['in_peak'])}" if tag else "output only"
+            peaks = s.get("in_peaks") or ()
+            if la.in_name and len(peaks) > 1:          # each pair as it comes in
+                src += "  (" + "  ".join(f"{n} {db(p)}" for n, p in zip(IN_NAMES, peaks)) + ")"
+            n_in, n_out = s.get("n_in", 0), s.get("n_out", 2)
+            self._io_widths(n_in, n_out)
+            aux = ""
+            if n_out >= 4:                             # outputs 3 and 4 beside the main pair
+                a3, a4 = s.get("aux_peak") or (0.0, 0.0)
+                aux = f"  (3 {db(a3)}  4 {db(a4)})"
             mode = f"{s['mode']}  ·  " if s.get("mode") else ""
-            text = (f"{mode}{src}  out {db(s['out_peak'])}  ·  dsp {s['load']:.0%} "
+            timing = f"late {s['late']}"
+            if s.get("host"):                          # a driver that calls us (gacha_glitch.Cadence):
+                timing += f"  over {s['over']}  busiest {s['use']:.0%}"   # the stalls, the worst lately
+                if s["host"] != la.block:              # its buffer is not our block
+                    timing += f"  (driver buffer {s['host']} frames)"
+            text = (f"{mode}{src}  out {db(s['out_peak'])}{aux}  ·  dsp {s['load']:.0%} "
                     f"peak {s['peak']:.0%}  ·  "
                     f"buffers {s['buffer_ms']:.1f} ms  ·  sync {s['delay_ms']:.0f} ms  ·  "
-                    f"overflows {s['dropped']}  underruns {s['underruns']}  late {s['late']}  "
+                    f"overflows {s['dropped']}  underruns {s['underruns']}  {timing}  "
                     f"gap {s['gap_ms']:.1f} ms")
+            watch = self._watch_show(s)                # the sound itself against the loopback's copy
+            if watch:
+                text += f"  ·  {watch}"
             src = self.backdrop.live_source()
             lat = src.capture_latency_ms if src is not None else None
             if lat is not None:
                 # what the picture is already late by before paint and display
                 text += f"  ·  picture {lat:.0f} ms + paint + display"
             self.through_status.setText(text)
+            if self.gt_btn.isChecked():                # the glitch test's own line
+                self._glitch_show(la)
 
     def _update_live_meter(self):
         self.live_level.setValue(int(100 * self.live.loud))
@@ -13926,7 +15677,7 @@ All three sit next to the program.</li>
     def _video_look(self):
         """Effect state for the frame being drawn, from the playhead: the
         song's, or in live mode the tap-tempo clock with the input's loudness.
-        With nothing playing (idle) the ticked effects of the Video FX tab
+        With nothing playing (idle) the ticked effects of the VideoFX tab
         still run, on the tap-tempo clock at a steady mid loudness: no random
         look, so what is ticked is what shows, and the clip is left alone.
         A perform section sounding without the live input counts like live

@@ -3,7 +3,7 @@
 gacha_scene.py — the scenes: eight snapshots of the whole live state, each
 recalled at once or morphed into over a few bars.
 
-A scene is what the Perform, Audio FX, LFO, Video and M:C tabs hold at the
+A scene is what the Perform, AudioFX, LFO, Video and M:C tabs hold at the
 moment you press save, in five groups a scene can carry or leave alone:
 "audio" (the twelve racks and their volumes, the main volume, the sync
 delay, the A/B pedal, the burst length, the eight VST knobs and the inserts

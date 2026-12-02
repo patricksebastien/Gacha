@@ -7,16 +7,91 @@ path can carry effects and, later still, the generated material.
 
 Built on PortAudio (the sounddevice package) with Python in the loop:
 
-    input device --read--+-> [analysis tap] -> live rack -> sync delay --+
-    radio (gacha_radio) -+                                               |
-    section player: 7 drum voices x sqrt(A/B) -> mute -> voice racks -+  |
-                    layers, chops, one-shots x sqrt(A/B) -------------+  |
-    song player (a render's stems) -------------------------+-> 4 stem   +-> VST3 inserts -> gain -> limiter -->write--> output
-                                                               racks, F1-F4 |  (gacha_vst)
-    loop player (a file on the clock's bar, gacha_loop) -> loop rack -------+
+    inputs 1-2, 3-4, 5-6 --read--> on, volume --+-- with the tape --+
+    radio (gacha_radio) ------------------------|-------------------+-> [analysis tap] -> live rack -> sync delay -> pedal --+
+                                                +-- straight -------------------------------------------------------------->+
+    section player: 7 drum voices x sqrt(A/B) -> mute -> voice racks -+                                                     |
+                    layers, chops, one-shots x sqrt(A/B) -------------+                                                     |
+    song player (a render's stems) -------------------------+-> 4 stem racks, F1-F4 -------------------------------------->+-> VST3 inserts -> gain -> limiter -->write--> outputs 1-2
+    loop player (a file on the clock's bar, gacha_loop) -> loop rack ----------------------------------------------------->+   (gacha_vst)
+    the live bus, the stems, each voice, the loop, the click: those ticked for it, in mono -> gain -> its volume -> limiter -->write--> output 3, output 4
+
+The inputs (`in_mix`, IN_MIX): the device's first three stereo pairs are
+read where it has them (a deck on 1-2, a drum machine on 3-4, a turntable
+on 5-6), each with a switch, a volume, a tick for the takes and one for
+the tape. A pair on and with the tape is the tape: summed with the others
+of its kind into the analysis, the live rack, the sync delay and the A side
+of the pedal, as the one input always was. A pair on and not with the tape
+goes straight into the mix after the pedal, dry and on time: a drum machine
+that plays our MIDI notes must not fade where the pedal brings the section
+in, nor wait for the picture. The takes record the pairs ticked for them, at
+their volumes, whether they are on or not (a record sampled with its fader
+down). A device of one pair, or of one channel, is that pair alone.
+
+Outputs 3 and 4 (`aux`, `aux_only`, AUX_SOURCES), on a device that has
+them: each carries the mono sum of what is ticked for it, picked up where
+the mix is made (the live bus after the pedal, a stem after its rack and
+its F key, a drum voice after its own rack and under F1, the loop after its
+rack, the metronome's click), under the main volume, then a volume of its
+own (`aux_gain`, ramped) and a limiter of its own. As a copy outputs 1-2
+are as ever; with the output's `aux_only` what
+it carries leaves outputs 1-2: the sub alone on output 3 for a subwoofer,
+the click on output 4 for a headphone. A voice sent away leaves the kit's
+bus with it (its own rack still shapes it, the drums rack does not); the
+voices are a section's, a song's kit is its drums stem whole. The
+master's inserts and the freeze are outputs 1-2's; the recording's buses
+stay whole whatever leaves, its master is outputs 1-2. One source is not a
+part of the mix but the whole of it: "main" (AUX_MAIN), the main pair as
+outputs 1-2 get it, after the inserts, the freeze, the main volume and the
+master's limiter, its left side on output 3 and its right on output 4, so
+both ticked are a second pair of outputs 1-2. It is added past the output's
+own limiter (it has been through the master's), under the output's volume,
+and it is a copy whatever `aux_only` says.
+
+The outputs' EQ (`out_eq`, OUT_EQ; gacha_fx.Eq, the racks' three bands):
+the main pair has one after the inserts and before its volume and its
+limiter, outputs 3 and 4 one each before their own limiters, which also
+shapes the main pair's copy when the output carries it (that copy goes
+round the output's limiter, so a boost on it meets only the clip at full
+scale). Flat, none of them runs and no sample changes.
+
+The inputs' EQ (`in_eq`, IN_EQ): each pair has one on the sound as it
+comes in, before the pair's volume and its three ways into the engine, so
+the tape's mix, the straight one and the takes all carry it (as they all
+carry the volume), and the analysis hears it; a pair neither on nor in the
+takes is not run. The radio has one at its own level, before it joins the
+tape. The meters of the inputs and the test listeners (the round trip, the
+glitch test, the loopback watch) read the sound before it.
+
+The level meters (`meters`, `levels`, METERS): while the window's mixer is
+in view it sets `meters`, and each block leaves a peak per meter in
+`levels` (stats()["levels"], in METERS' order): the input pairs as they
+come in, before their switch and their volume (the level to set the
+interface's gain by), the radio at its own level, every rack's channel as
+it goes into the mix (the live bus after the pedal, a stem after its rack,
+its volume and its F key, a voice after its own rack, the loop after its
+rack), outputs 3 and 4 and the main pair as the driver gets them, after
+their limiters. A meter jumps to a peak and falls METER_FALL_DB a second
+from it, here, so whoever reads it at whatever pace misses no peak. With
+`meters` off nothing is measured.
+
+Is it glitching (gacha_glitch): on a driver that calls us the callbacks
+are timed against the driver's grid (`cad`: `over`, the buffers handed
+back after their period had ended, and `late`, those past the driver's own
+margin, the ones heard once set_margin() has the measured figure), and the
+glitch test (`glitch.on`) puts a steady tone on every output in the mix's
+place, the whole mix still made underneath, while every open input is
+listened to for it (test_state()). The device's inputs are all opened for
+that, IN_OPEN at the most: an interface's loopback pair comes after its
+analog inputs, and the tone is found there with no cable. `stall` holds
+one block back on purpose, under the test only: how the margin is measured.
+And all the time, the show playing, `watch` holds every block handed to
+the driver against the copy of outputs 1-2 such a loopback pair brings
+back: a block that differs is a break in the sound itself, counted with no
+tone and no timing in it (stats()["loop"]).
 
 The radio (gacha_radio.RadioStream, `radio`): a station of the internet,
-decoded by an ffmpeg beside us into a ring, is added to the input's block
+decoded by an ffmpeg beside us into a ring, is added to the tape's mix
 before anything reads it, so it is the tape wherever there is one: the
 analysis, the takes' dry sound, the live rack, the A side of the pedal, the
 live bus of the recording. With no input device it is the input.
@@ -89,6 +164,19 @@ occasional over- or underrun over long runs is normal.
     la.loop.play(); la.loop.stop()         # through la.racks["loop"], not under A/B
     la.radio.play(url, name, ffmpeg)       # a station into the live input's place (gacha_radio)
     la.radio.gain = 0.8; la.radio.stop()   # its level; la.radio.state() says how it is doing
+    la.in_mix = ((True, 1.0, True, True),  # per input pair: on, volume, in the takes, with the tape
+                 (True, 0.8, False, False), (False, 1.0, True, True))
+    la.aux = (("sub",), ("drums", "layers", "events"))   # what outputs 3 and 4 carry
+    la.aux = (("main",), ("main",))        # ...or the main pair: 3-4 a second outputs 1-2
+    la.aux_only = (True, False)            # output 3's leaves outputs 1-2, output 4's is a copy
+    la.aux_gain = (0.5, 1.0)               # outputs 3 and 4: their own volumes, as gains
+    la.racks["drums"].eq["low"] = -6.0     # a rack's EQ: dB per band (low, mid, high), flat at 0
+    la.out_eq["main"]["high"] = 3.0        # ...and the outputs': "main", "out3", "out4"
+    la.in_eq["in2"]["low"] = -9.0          # ...and the inputs': "in1", "in2", "in3", "radio"
+    la.meters = True; la.levels            # the level meters (METERS): a peak each, falling
+    la.glitch.on = True                    # the glitch test: a tone in the mix's place
+    la.test_state()                        # ...its counts, the input it is heard on
+    la.stall = 2.5; la.set_margin(2.2)     # a block held on purpose; the driver's margin
 
 The decay (gacha_fx.Decay): a rack's decay knob is how long each sample of
 its channel plays, and a rack only gets the channel's mix, so the players
@@ -107,7 +195,12 @@ decay random, the knob under it, leaves it to chance sample by sample
 picked one cut short by its own draw, made again every time the loop's
 own read comes to it. A move on it (auto fx drums, auto song) raises it
 for as long as it is on: the random in force is the larger of the knob and
-the move.
+the move. The decay echo, the pick under that one (gacha_fx's note): a
+sample whose decay comes out very short is thrown as the player's read
+comes to it (Decay.throws), its blip cut from the stem as it sounds and
+brought back a time of the bar apart (DecayEcho, mixed into the stem's
+block before its rack); the stem's other samples wait until it has rung
+out, or play on. A section landing frees its stems, a stop cuts the echoes.
 
 MIDI out: every drum hit of the section and the song is in their event
 timelines (role, time, velocity), rendered before it sounds, so the block
@@ -149,9 +242,10 @@ except (ImportError, OSError) as e:        # no package, or no libportaudio
     SD_ERROR = str(e)
 from gacha_frag import FRAGMENTS, Fragments
 from gacha_freeze import FREEZE, Freeze
+from gacha_glitch import Cadence, LoopWatch, ToneTest
 from gacha_metro import Metronome, VEL as METRO_VEL
-from gacha_fx import (ALL_CHANNELS, AT_SOURCE, DECAY_OFF, Decay, FX_SET, Gestures, LOOP, Rack, STEM_CHANNELS,
-                      VOICES, onset_table)
+from gacha_fx import (ALL_CHANNELS, AT_SOURCE, DECAY_OFF, Decay, DecayEcho, EQ_BANDS, Eq, FX_SET, Gestures,
+                      LOOP, Rack, STEM_CHANNELS, VOICES, decay_echo_bars, onset_table)
 from gacha_loop import LoopPlayer
 from gacha_radio import RadioStream
 from gacha_showrec import BUSES as SHOW_BUSES, ROWS as SHOW_ROWS, ShowRecorder
@@ -172,6 +266,31 @@ SWITCH_INTERVAL = 0.0005         # s, while a stream is open; Python's default 5
                                  # it, a 128-frame block takes 11 ms at 5 ms, 4 ms
                                  # at 1 ms and under 1 ms at 0.5 ms
 MAX_DELAY_MS = 2000              # the sync delay's ring
+# the inputs: the first three stereo pairs of the device (1-2, 3-4, 5-6: a
+# deck, a drum machine, a turntable), each with a row of LiveAudio.in_mix,
+# (on, volume, takes, tape); as shipped the first pair alone is on, in the
+# takes and the tape, as ever; the others wait for their switch, straight
+# into the mix
+IN_PAIRS = 3
+IN_OPEN = 16                     # input channels opened at the most: past the pairs above
+                                 # nothing is mixed, the glitch test listens there (an
+                                 # interface's loopback channels come after its analog ones)
+IN_MIX =((True, 1.0, True, True), (False, 1.0, False, False), (False, 1.0, False, False))
+# what outputs 3 and 4 can carry (LiveAudio.aux), a mono sum each: the live
+# bus, the drums stem, each drum voice, the other stems, the loop, the
+# metronome's click
+AUX_MAIN = "main"                # ...and the main pair itself: its left side on output 3, its
+                                 # right on output 4, as outputs 1-2 get them (a copy, always)
+AUX_SOURCES = (AUX_MAIN, "live", "drums") + VOICES + STEM_CHANNELS[1:] + (LOOP, "click")
+# the level meters (LiveAudio.levels, measured while `meters` is on), one
+# peak each: the input pairs as they come in, the radio at its level, every
+# rack's channel as it goes into the mix (after its rack, its volume and
+# its switch), outputs 3 and 4 and the main pair as the driver gets them
+METERS = tuple(f"in{_k}" for _k in range(1, IN_PAIRS + 1)) + ("radio",) + ALL_CHANNELS \
+    + ("out3", "out4", "main")
+METER_FALL_DB = 20.0             # a meter falls this many dB a second from its last peak
+OUT_EQ = ("main", "out3", "out4")    # the outputs with an EQ of their own (LiveAudio.out_eq)
+IN_EQ = METERS[:IN_PAIRS + 1]        # ...and the inputs: the pairs and the radio (LiveAudio.in_eq)
 
 
 def power_hints(on):
@@ -331,6 +450,21 @@ def _device_index(name, kind, api=None):
         if d["hostapi"] == idx and d["name"] == name and d[f"max_{kind}_channels"] >= 1:
             return i, d
     raise RuntimeError(f"{name}: not found (unplugged?)")
+
+
+def _in_width(d, wide=True):
+    """Input channels to open on device `d`: all of them, IN_OPEN at the
+    most (the first IN_PAIRS pairs are the mix's, the rest only listened
+    to by the glitch test; a mono device its one channel); the first pair
+    alone when not `wide`."""
+    n = int(d["max_input_channels"])
+    return min(n, IN_OPEN) if wide and n >= 4 else min(2, n)
+
+
+def _out_width(d, wide=True):
+    """Output channels to open on device `d`: 4 when it has outputs 3 and
+    4 (and `wide`), else the main pair."""
+    return 4 if wide and int(d["max_output_channels"]) >= 4 else 2
 
 
 def drum_table(events, sr, style=None, bpm=None, root=None, length_s=None, mode=None,
@@ -611,7 +745,9 @@ class SectionPlayer:
         self._L = 0                          # the lookahead in transport frames this block
         self.frag = Fragments(sr)            # the fragments (class note), after the render
         self.dec = Decay(sr)                 # the decay (class note): LiveAudio sets its values
+        self.dec_echo = DecayEcho(sr)        # the decay echo: the blips the decay threw, coming back
         self._grain_fresh = None             # a grain's new ground for the decay random, see _render
+        self._grain_at = 0                   # ...and the block frame the stretch's frame 0 sounds at
 
     @property
     def playing(self):
@@ -900,8 +1036,8 @@ class SectionPlayer:
             grain = data[:, idx] * WIN
             if g is not None:
                 grain = grain * g
-            dg = self.dec.gain(name, idx, None, self._grain_fresh)   # the decay, of the
-                                                         # frames it is cut from
+            dg = self.dec.gain(name, idx, None, self._grain_fresh,   # the decay, of the
+                               self._grain_at + o)       # frames it is cut from
             if dg is not None:
                 grain = grain * dg
             a = o % OLA_N
@@ -945,8 +1081,9 @@ class SectionPlayer:
         # anew for the decay random; a stretch's grain from its new half on
         fresh = 0 if rep is None else None
         self._grain_fresh = HOP if rep is None else None
+        self._grain_at = lead - o0
         for name, data in self.stems.items():
-            dg = self.dec.gain(name, plan[0], run, fresh) if plan is not None else None
+            dg = self.dec.gain(name, plan[0], run, fresh, lead) if plan is not None else None
             if use:
                 blk = self._stretch(name, data, grains, o0, n_out)
                 if xf is not None:                       # varispeed fading out under it
@@ -1338,6 +1475,8 @@ class SectionPlayer:
             self.stems, self.events, self.n, self.pos = None, [], 0, 0
             self._ev = None
             self.dec.tables = {}
+            self.dec.free()
+            self.dec_echo.clear()
             self.fill_armed, self._echo, self.riser = None, None, None
             self.repeat, self._rep_anchor, self._heard = None, None, None
             self._rep_release = None
@@ -1353,6 +1492,8 @@ class SectionPlayer:
         self.stems, self.events, self.bpm, self.bars = stems, events, bpm, bars
         self._ev = table
         self.dec.tables = starts
+        self.dec.free()                           # the section landing plays its first samples:
+        # an echo of the one before rings on over it, but holds nothing back
         self._covered, self._pend_covered = self._pend_covered, 0
         self.n = next(iter(stems.values())).shape[1]
         self.beat_frames = int(round(60.0 / bpm * self.sr))
@@ -1470,7 +1611,7 @@ class SectionPlayer:
         self.hits = []
         self.grid_i0, self.grid_lead = None, 0
         self.grid_off = 0
-        self.dec.begin()                              # the decay knobs for this block
+        self.dec.begin(bs)                            # the decay knobs for this block
         bar_f = 4 * self.beat_frames
         breaking = self.fill_armed or self._fill is not None
         crossed, self._bar_crossed = self._bar_crossed, False
@@ -1486,6 +1627,8 @@ class SectionPlayer:
             wait = self.waiting_for()
             if wait is None or now + self.out_lat + bs / self.sr >= wait:   # a timed start: not yet
                 self._swap(now, bs)
+        # a bar in output frames, for the decay echo's time
+        self.dec.bar = 4.0 * self.beat_frames / self.rate if self.stems is not None else 0.0
         if self._fill is not None:
             self._rep_anchor, self._heard = None, None   # a break wins; a held repeat re-anchors after
             on_beat = self._fill_block(out, bs)
@@ -1591,7 +1734,23 @@ class SectionPlayer:
             out["events"] = ev
         if self.bursts:
             out["burst"], self.bursts = self._sum_clips(self.bursts, bs)
+        if self.dec.throws:                           # the samples the decay echo took in this block
+            self._throw()
+        if self.dec_echo.on:                          # ...and the echoes ringing
+            self.dec_echo.mix(out, bs)
         return out
+
+    def _throw(self):
+        """The blips Decay threw while this block was read (gacha_fx's
+        decay echo) into their echoes: cut from the stems as they sound,
+        pitched by the read's speed where the varispeed is heard."""
+        rate = 1.0
+        if not (self.locked and self._head_mode != "brake"):
+            rate = self.rate * (self._head_rate if self._head_mode in ("half", "double") else 1.0)
+        throws, self.dec.throws = self.dec.throws, []
+        for name, row, k, dj, bars in throws:
+            data = self.stems.get(name) if self.stems is not None else None
+            self.dec_echo.throw(self.dec, name, data, self.n, row, k, dj, bars, rate)
 
     def _fill_block(self, out, bs):
         """One block of the break into `out`; `pos` follows the slice that
@@ -1767,6 +1926,7 @@ class SongPlayer:
         self.lookahead = 0
         self.hits = []
         self.dec = Decay(self.sr)             # the decay: LiveAudio sets its values
+        self.dec_echo = DecayEcho(self.sr)    # ...and the decay echo's repeats
 
     def set_events(self, events, style=None, bpm=None, roots=None, sub=None):
         """The render's event timeline (its meta's `events`), for the MIDI
@@ -1856,6 +2016,9 @@ class SongPlayer:
         """{stem: (2, bs)} for the next block, or None when not playing."""
         self.hits = []
         if self.state != "playing" or self.stems is None:
+            if self.dec_echo.on or self.dec.busy:     # paused or stopped: no echo left hanging
+                self.dec_echo.clear()
+                self.dec.free()
             return None
         i0 = self.pos
         end = min(self.n, i0 + bs)
@@ -1863,13 +2026,20 @@ class SongPlayer:
             a = i0 + self.lookahead
             table_hits(self._ev, a, min(self.n, a + bs), -a, self.hits)
         out = {}
-        self.dec.begin()
+        self.dec.begin(bs)
+        self.dec.bar = 240.0 / self.bpm * self.sr if self.bpm else 0.0   # the decay echo's bar
         run = (i0, end - i0) if self.dec.on and self.has_stems and end > i0 else None
         for name, data in self.stems.items():
             blk = np.zeros((2, bs), np.float32)
             dg = self.dec.gain(name, None, run, 0) if run is not None else None
             blk[:, : end - i0] = data[:, i0:end] if dg is None else data[:, i0:end] * dg
             out[name] = blk
+        if self.dec.throws:                           # the decay echo, as the section player's
+            throws, self.dec.throws = self.dec.throws, []
+            for name, row, k, dj, bars in throws:
+                self.dec_echo.throw(self.dec, name, self.stems.get(name), 0, row, k, dj, bars)
+        if self.dec_echo.on:
+            self.dec_echo.mix(out, bs)
         self.pos = end
         if end >= self.n:
             self.state, self.ended = "stopped", True
@@ -1888,6 +2058,36 @@ class LiveAudio:
         self.exclusive = bool(exclusive)     # Windows: WASAPI exclusive first
         self.api = api                       # host API name, None = the best present
         self.mode = ""                       # how the devices were opened, for the status
+        self.n_in, self.n_out = 0, 2         # channels open (_open_streams): 0 to 6 in, 2 or 4 out
+        # the input pairs (IN_MIX): each (on, volume, takes, tape); the GUI
+        # writes the whole tuple, _inputs() ramps to it
+        self.in_mix = IN_MIX
+        self.in_peaks = ()                   # each open pair's peak as it comes in, 0..1
+        # outputs 3 and 4, when the device has them: the sources each one
+        # carries (AUX_SOURCES), and whether those leave outputs 1-2 for it
+        self.aux = ((), ())
+        self.aux_only = (False, False)
+        self.aux_peak = (0.0, 0.0)           # their last block's peaks
+        self.aux_gain = (1.0, 1.0)           # their own volumes, under the main one (ramped)
+        # the level meters (METERS): the window asks for them while its
+        # mixer is in view (`meters`); nothing is measured otherwise
+        self.meters = False
+        self.levels = (0.0,) * len(METERS)   # each one's peak, falling METER_FALL_DB a second
+        self._lv = None                      # name -> the level reached, while they run
+        self._aux_key = None                 # (aux, aux_only, n_out) the plan below was made from
+        self._aux_of, self._aux_moved = {}, frozenset()
+        self._aux_lim = self._aux_limiters()
+        # the outputs' EQ (OUT_EQ; gacha_fx.Eq, three bands each, dB, flat at
+        # 0): the main pair's after the inserts and before its volume and
+        # its limiter, outputs 3 and 4's before their own limiters and on
+        # the main pair's copy when they carry it
+        self.out_eq = {name: {k: 0.0 for k, *_ in EQ_BANDS} for name in OUT_EQ}
+        # ...and the inputs' (IN_EQ): each pair's as it comes in, before its
+        # volume, so it is in what is heard, in the takes and in the
+        # analysis alike; the radio's at its own level, before it joins the
+        # tape's mix
+        self.in_eq = {name: {k: 0.0 for k, *_ in EQ_BANDS} for name in IN_EQ}
+        self._out_eqs()
         self.racks = {ch: Rack(self.sr) for ch in ALL_CHANNELS}   # live in, 4 stems, 7 voices
         # the settings the GUI fills, this process's own copies by name (the
         # GUI's process has others): the effects' (gacha_fx.FX_SET), the
@@ -1975,12 +2175,23 @@ class LiveAudio:
         self.load = 0.0                      # DSP time / block time, smoothed
         self.dropped = 0                     # input overflows (blocks lost to late reads)
         self.underruns = 0                   # output underflows (the device starved)
-        self.late = 0                        # blocks that came more than 2 blocks apart
+        self.late = 0                        # buffers that started more than a period late
                                              # (the driver's callback stalled: a glitch)
         self.peak = 0.0                      # the worst block of the last second or so
-        self.gap_ms = 0.0                    # the longest wait between two callbacks, lately
+        self.gap_ms = 0.0                    # the longest wait between two buffers, lately
         self.rounds = 0
         self._cb_last = None                 # perf_counter of the last callback's start
+        # is it glitching (gacha_glitch): the callbacks' timing against the
+        # driver's grid, and the glitch test, a tone in the mix's place with
+        # the inputs listened to for it
+        self.cad = Cadence(self.sr)
+        self.glitch = ToneTest(self.sr, self.block)
+        self.watch = LoopWatch(self.sr, self.block)   # outputs 1-2 against a loopback's copy of them:
+                                                      # the breaks in the sound itself, the show playing
+        self.stall = 0.0                    # blocks to hold the next callback for, once: a late
+                                             # one made on purpose (the test on only)
+        self.stalled = (0, 0.0)              # how many were made, and the use of the last one
+        self._test0 = None                   # the counts as the test began
         self._old_switch = None              # the switch interval before start(), callback mode
         self.buffer_ms = 2000.0 * self.block / self.sr
         self.out_latency_ms = 1000.0 * self.block / self.sr   # what is written but not yet heard
@@ -2087,13 +2298,13 @@ class LiveAudio:
                                         daemon=True)
         self._thread.start()
 
-    def _cb_duplex(self, indata, outdata, frames, _time, status):
-        self._cb_process(indata, outdata, frames, status)
+    def _cb_duplex(self, indata, outdata, frames, tinfo, status):
+        self._cb_process(indata, outdata, frames, status, tinfo)
 
-    def _cb_out(self, outdata, frames, _time, status):
-        self._cb_process(None, outdata, frames, status)
+    def _cb_out(self, outdata, frames, tinfo, status):
+        self._cb_process(None, outdata, frames, status, tinfo)
 
-    def _cb_process(self, indata, outdata, frames, status):
+    def _cb_process(self, indata, outdata, frames, status, tinfo=None):
         """One driver buffer in, one out, on the driver's thread."""
         try:
             if self._cb_last is None:                # the driver's thread, named for the logs
@@ -2106,31 +2317,46 @@ class LiveAudio:
                     self.underruns += 1
             now = time.monotonic()
             t0 = time.perf_counter()
-            # the cadence: a block more than two blocks after the last one
-            # came late (the thread waited, for the GIL most likely), which
-            # the driver has already played as a gap; ASIO reports no
-            # underflow flag, so this is the count to watch
-            last, self._cb_last = self._cb_last, t0
-            if last is not None:
-                gap = t0 - last
-                if gap > 2.0 * frames / self.sr:
-                    self.late += 1
-                self.gap_ms = max(1000.0 * gap, self.gap_ms * (1.0 - 2.0 * frames / self.sr))
+            # the cadence (gacha_glitch.Cadence): this buffer against the
+            # driver's grid. One that started more than a period late, or
+            # went back after its period had ended, the driver has played
+            # as a gap unless its own margin took it; ASIO reports no
+            # underflow flag, so these are the counts to watch
+            self._cb_last = t0
+            cad = self.cad
+            try:
+                stamp = tinfo.currentTime if tinfo is not None else None
+            except Exception:
+                stamp = None
+            cad.begin(t0, frames, stamp)
+            self.gap_ms = cad.gap_ms
+            made = False
+            if self.stall:                           # a late one made on purpose, under the test
+                hold, self.stall = float(self.stall), 0.0
+                if self.glitch.on:
+                    self.watch.excuse()              # the break it makes is not the machine's
+                    time.sleep(min(hold, 64.0) * frames / self.sr)
+                    made = True
             if indata is None:
                 x = np.zeros((2, frames), np.float32)
-            else:
-                x = indata.T if indata.shape[1] == 2 else np.repeat(indata.T, 2, axis=0)
+            else:                                    # (frames, channels): a mono device twice
+                x = np.repeat(indata.T, 2, axis=0) if indata.shape[1] == 1 else indata.T
                 x = np.ascontiguousarray(x, dtype=np.float32)
             if frames != self.block:                 # a driver handing odd sizes
-                y = np.zeros((2, frames), np.float32)
+                y = np.zeros((self.n_out, frames), np.float32)
                 n = min(frames, self.block)
-                xb = np.zeros((2, self.block), np.float32)
+                xb = np.zeros((x.shape[0], self.block), np.float32)
                 xb[:, :n] = x[:, :n]
                 y[:, :n] = self._dsp_block(xb, now)[:, :n]
             else:
                 y = self._dsp_block(x, now)
             outdata[:] = y.T
-            r = (time.perf_counter() - t0) / (frames / self.sr)
+            t1 = time.perf_counter()
+            cad.end(t1)
+            self.late = cad.late
+            if made:
+                self.stalled = (self.stalled[0] + 1, cad.last)
+            r = (t1 - t0) / (frames / self.sr)
             self.load = 0.9 * self.load + 0.1 * r
             self.peak = max(r, self.peak * (1.0 - 4.0 * frames / self.sr))   # ~1/e in 250 ms
             self.rounds += 1
@@ -2171,6 +2397,7 @@ class LiveAudio:
         for ch, r in self.racks.items():
             r.amounts.update(old_racks[ch].amounts)
             r.vol = old_racks[ch].vol
+            r.eq.update(old_racks[ch].eq)
         old_player = self.player
         self.player = SectionPlayer(sr)
         self.player.on = self.on
@@ -2179,8 +2406,34 @@ class LiveAudio:
         self.loop = LoopPlayer(sr)                    # the window loads its loop again, at this rate
         self.radio.set_sr(sr)                         # the station on: decoded again, at this rate
         self._limiter = Limiter(threshold_db=-1.0, release_ms=100.0)
+        self._aux_lim = self._aux_limiters()
+        self._out_eqs()                               # the same gains (out_eq), filters at this rate
+        limit, level, watching = self.cad.limit, self.glitch.level, self.watch.on
+        self.cad = Cadence(sr)
+        self.glitch = ToneTest(sr, self.block)
+        self.watch = LoopWatch(sr, self.block)
+        self.cad.limit, self.glitch.level, self.watch.on = limit, level, watching
         self.buffer_ms = 2000.0 * self.block / sr
         self.out_latency_ms = 1000.0 * self.block / sr
+
+    def _out_eqs(self):
+        """The outputs' EQs for this rate, on the gains of out_eq: the main
+        pair's (stereo), and for each of outputs 3 and 4 two of one channel
+        that share the output's gains, one for what its limiter carries and
+        one for the main pair's copy, which goes round that limiter."""
+        g = self.out_eq
+        self._eq_main = Eq(self.sr, g["main"])
+        self._eq_aux = tuple(Eq(self.sr, g[n], channels=1) for n in OUT_EQ[1:])
+        self._eq_copy = tuple(Eq(self.sr, g[n], channels=1) for n in OUT_EQ[1:])
+        # the inputs' with them (in_eq): a pair each, then the radio
+        self._eq_in = tuple(Eq(self.sr, self.in_eq[n]) for n in IN_EQ[:IN_PAIRS])
+        self._eq_radio = Eq(self.sr, self.in_eq[IN_EQ[IN_PAIRS]])
+
+    @staticmethod
+    def _aux_limiters():
+        """Outputs 3 and 4 each have the master's limiter to themselves: a
+        sub on one does not duck what the other carries."""
+        return tuple(Limiter(threshold_db=-1.0, release_ms=100.0) for _ in range(2))
 
     def stop(self):
         self._stop.set()
@@ -2282,11 +2535,53 @@ class LiveAudio:
                                    f"({frames} frames at {sr} Hz, block {bs})"}
 
     def stats(self):
+        cad = self.cad
         return {"in_peak": self.in_peak, "out_peak": self.out_peak,
+                "in_peaks": self.in_peaks, "aux_peak": self.aux_peak,
+                "levels": self.levels,
+                "n_in": self.n_in, "n_out": self.n_out,
+                "over": cad.over, "use": cad.use, "host": cad.host, "limit": cad.limit,
+                "loop": self.watch.snapshot(),
                 "load": self.load, "peak": self.peak, "gap_ms": self.gap_ms,
                 "dropped": self.dropped, "late": self.late,
                 "underruns": self.underruns, "buffer_ms": self.buffer_ms,
                 "delay_ms": float(self.delay_ms), "mode": self.mode}
+
+    def set_margin(self, limit):
+        """The driver's margin, in periods (gacha_glitch.Cadence.limit):
+        from here on `late` counts the stalls past it. A glitch test
+        running starts its counts again, so the stalls made to measure the
+        margin, and those counted against the old one, are not in its
+        verdict; the tone and the input it is heard on stay."""
+        self.cad.limit = max(1.0, float(limit))
+        if self._test0 is not None and (self.glitch.on or self.glitch.active):
+            self.cad.mark()
+            self.glitch.glitches = 0
+            self._test0 = {"t": time.monotonic(), "late": self.late, "over": self.cad.over,
+                           "xruns": self.dropped + self.underruns}
+
+    def test_state(self):
+        """The glitch test as it stands, for the window; None while it is
+        off. The counts are since it began: `over` the stalls the timing
+        saw (gacha_glitch.Cadence; `timed` False where no driver calls us
+        and only the xruns speak) and `late` those past the driver's
+        margin `limit`, `use` the busiest buffer as a share of its period,
+        `gap_ms` the longest wait, `xruns` what the driver itself
+        reported; `heard` the input the tone comes back on (1-based, None:
+        on none) with `glitches` counted there and its `level`; `inputs`
+        how many are open; `stalled` (how many stalls were made on
+        purpose, the use of the last)."""
+        gt, b = self.glitch, self._test0
+        if b is None or not (gt.on or gt.active):
+            return None
+        cad = self.cad
+        return {"secs": time.monotonic() - b["t"], "late": self.late - b["late"],
+                "over": cad.over - b["over"], "use": cad.use_max, "gap_ms": cad.gap_max,
+                "timed": bool(cad.host), "host": cad.host, "limit": cad.limit,
+                "stalled": self.stalled,
+                "xruns": self.dropped + self.underruns - b["xruns"],
+                "heard": None if gt.ch is None else gt.ch + 1, "glitches": gt.glitches,
+                "level": gt.level_in, "inputs": self.n_in, "hz": gt.hz}
 
     # ------------------------------------------------------------ thread
     def _delay_frames(self):
@@ -2316,31 +2611,44 @@ class LiveAudio:
         errors = []
         asked = self.sr
         rates = [self.sr]
+        widths = [False]                      # the first pair in, outputs 1-2: what every device has
         try:                                  # the device's own rate as a fallback
             _j, d = _device_index(self.out_name, "output", self.api)
             native = int(d["default_samplerate"])
             if native and native != self.sr:
                 rates.append(native)
+            more = _out_width(d) > 2          # more to open: inputs 3-4 and 5-6, outputs 3-4
+            if self.in_name:
+                more = more or _in_width(_device_index(self.in_name, "input", self.api)[1]) > 2
+            if more:
+                widths.insert(0, True)        # first; a driver that refuses gets the pair alone
         except Exception:
             pass
         for sr in rates:
             for label, extra in modes:
-                try:
-                    if sr != self.sr:
-                        self._set_sr(sr)
-                    src, snk = self._open_streams(extra, duplex=(api_name == "ASIO"),
-                                                  callback=callback)
-                    self.mode = f"{label} @ {sr} Hz"
-                    if sr != asked:
-                        self.mode += f" (the device's own, {asked} refused)"
-                    if errors:
-                        self.mode += f" ({errors[-1]})"
-                    return src, snk
-                except Exception as e:
-                    errors.append(f"{label} {sr} Hz: {str(e).strip()[:90]}")
+                for wide in widths:
+                    try:
+                        if sr != self.sr:
+                            self._set_sr(sr)
+                        src, snk = self._open_streams(extra, duplex=(api_name == "ASIO"),
+                                                      callback=callback, wide=wide)
+                        self.mode = f"{label} @ {sr} Hz"
+                        if self.n_in > 2 or self.n_out > 2:
+                            self.mode += f", {self.n_in} in {self.n_out} out"
+                        if sr != asked:
+                            self.mode += f" (the device's own, {asked} refused)"
+                        if errors:
+                            self.mode += f" ({errors[-1]})"
+                        return src, snk
+                    except Exception as e:
+                        errors.append(f"{label} {sr} Hz{', every channel' if wide else ''}: "
+                                      f"{str(e).strip()[:90]}")
         raise RuntimeError("; ".join(errors))
 
-    def _open_streams(self, extra, duplex=False, callback=False):
+    def _open_streams(self, extra, duplex=False, callback=False, wide=True):
+        """The stream or streams, n_in and n_out set to what they carry:
+        with `wide` the device's first three input pairs and its outputs 3
+        and 4 as well, where it has them; else the first pair and 1-2."""
         # two blocks of device buffer for the blocking loop; on ASIO the
         # suggested latency becomes the driver's buffer size, so one block
         # there, or the control panel shows twice what was asked
@@ -2348,29 +2656,34 @@ class LiveAudio:
         # in callback mode PortAudio adapts the driver's buffer to our block
         # size; in blocking mode on ASIO the driver's size is taken as is
         bs = 0 if (duplex and not callback) else self.block
-        j, _d = _device_index(self.out_name, "output", self.api)
+        j, dj = _device_index(self.out_name, "output", self.api)
+        n_out = _out_width(dj, wide)
         if duplex and self.in_name:                    # ASIO: one stream, in and out
             i, d = _device_index(self.in_name, "input", self.api)
+            n_in = _in_width(d, wide)
             st = sd.Stream(device=(i, j), samplerate=self.sr, blocksize=bs,
-                           channels=(min(2, int(d["max_input_channels"])), 2),
+                           channels=(n_in, n_out),
                            dtype="float32", latency=lat, extra_settings=extra,
                            callback=self._cb_duplex if callback else None)
+            self.n_in, self.n_out = n_in, n_out
             return st, st
-        src = None
+        src, n_in = None, 0
         if self.in_name:
             i, d = _device_index(self.in_name, "input", self.api)
+            n_in = _in_width(d, wide)
             src = sd.InputStream(device=i, samplerate=self.sr, blocksize=bs,
-                                 channels=min(2, int(d["max_input_channels"])),
+                                 channels=n_in,
                                  dtype="float32", latency=lat, extra_settings=extra)
         try:
             snk = sd.OutputStream(device=j, samplerate=self.sr, blocksize=bs,
-                                  channels=2, dtype="float32", latency=lat,
+                                  channels=n_out, dtype="float32", latency=lat,
                                   extra_settings=extra,
                                   callback=self._cb_out if callback else None)
         except Exception:
             if src is not None:
                 src.close()
             raise
+        self.n_in, self.n_out = n_in, n_out
         return src, snk
 
     @staticmethod
@@ -2424,9 +2737,15 @@ class LiveAudio:
                         data, overflowed = src.read(bs)     # (bs, ch) float32
                         if overflowed:
                             self.dropped += 1
-                        x = data.T if data.shape[1] == 2 else np.repeat(data.T, 2, axis=0)
+                        x = np.repeat(data.T, 2, axis=0) if data.shape[1] == 1 else data.T
                     else:
                         x = silence
+                    if self.stall:                    # a late one made on purpose, under the test
+                        hold, self.stall = float(self.stall), 0.0
+                        if self.glitch.on:
+                            self.watch.excuse()
+                            time.sleep(min(hold, 64.0) * block_s)
+                            self.stalled = (self.stalled[0] + 1, 0.0)   # (not timed here)
                     now = time.monotonic()
                     t0 = time.perf_counter()
                     y = self._dsp_block(x, now)
@@ -2477,6 +2796,71 @@ class LiveAudio:
         self._ar = np.arange(bs)
         self._ab_now = float(self.ab)
         self._tw_now = self._tape_weight(self._ab_now)
+        self._in_g = [None] * IN_PAIRS            # each input pair's three gains reached (_inputs)
+        self._aux_g = [None, None]                # outputs 3 and 4: the volume each has reached
+        self._lv_fall = 10.0 ** (-METER_FALL_DB / 20.0 * bs / sr)   # a meter's fall per block
+
+    def _inputs(self, x):
+        """The block's input pairs (`x`, two rows a pair) mixed three ways
+        by their rows of in_mix, (on, volume, takes, tape): the tape's mix
+        (the pairs on and with the tape: the analysis, the live rack, the
+        sync delay, the pedal's A side), the straight one (on and not with
+        the tape: into the mix after the pedal, dry, no delay) and the
+        takes' (the pairs ticked for the takes at their volume, on or
+        not); None for a mix nothing is in. A gain that changed is ramped
+        over the block. A pair at its volume of 1 passes as it came."""
+        bs, rows, reached = self.block, self.in_mix, self._in_g
+        mixes = [None, None, None]
+        peaks = []
+        for k in range(min(IN_PAIRS, x.shape[0] // 2)):
+            p = x[2 * k:2 * k + 2]
+            peaks.append(float(np.abs(p).max()) if p.size else 0.0)
+            on, vol, take, tape = rows[k] if k < len(rows) else IN_MIX[k]
+            vol = max(0.0, float(vol))
+            want = (vol if on and tape else 0.0, vol if on and not tape else 0.0,
+                    vol if take else 0.0)
+            cur = reached[k] or want                  # the first block: there already
+            reached[k] = want
+            if any(want) or any(cur):                 # heard or recorded: through its EQ (in_eq)
+                p = self._eq_in[k].process(p)         # first, so the three mixes all have it
+            for j in range(3):
+                g0, g1 = cur[j], want[j]
+                if g0 != g1:
+                    part = p * np.linspace(g0, g1, bs, dtype=np.float32)
+                elif not g1:
+                    continue
+                else:
+                    part = p if g1 == 1.0 else p * np.float32(g1)
+                mixes[j] = part if mixes[j] is None else mixes[j] + part
+        self.in_peaks = tuple(peaks)
+        return mixes
+
+    def _aux_plan(self):
+        """What outputs 3 and 4 carry, from aux and aux_only: (source ->
+        the outputs it is sent to, 0 for output 3 and 1 for output 4; the
+        sources that leave outputs 1-2). Nothing while the device has no
+        outputs 3 and 4 open: every sound stays on 1-2 then. A voice is not
+        sent to an output the drums stem it is part of already goes to. The
+        main pair (AUX_MAIN) is a copy whatever the output's tick says: it
+        cannot leave outputs 1-2."""
+        key = (self.aux, self.aux_only, self.n_out)
+        if key != self._aux_key:
+            of, moved = {}, set()
+            if self.n_out >= 4:
+                for o in (0, 1):
+                    only = o < len(key[1]) and bool(key[1][o])
+                    for s in (key[0][o] if o < len(key[0]) else ()):
+                        if s in AUX_SOURCES and o not in of.setdefault(s, []):
+                            of[s].append(o)
+                            if only and s != AUX_MAIN:
+                                moved.add(s)
+                for v in VOICES:
+                    if v in of and v not in moved:
+                        of[v] = [o for o in of[v] if o not in of.get("drums", ())]
+                        if not of[v]:
+                            del of[v]
+            self._aux_of, self._aux_moved, self._aux_key = of, frozenset(moved), key
+        return self._aux_of, self._aux_moved
 
     def set_moves(self, gestures=None, bars=8):
         """The playing section's auto fx moves (gacha_fx.Gestures rows,
@@ -2715,7 +3099,9 @@ class LiveAudio:
         voice's, a voice's own knob that voice's when it is shorter) and
         the song's (its drums are one stem), then their decay randoms the
         same way, the ones above 0 (a move on one raises it: the larger of
-        the knob and the move). An auto fx move on a decay
+        the knob and the move), then their decay echoes, the ones picked,
+        as bars (the drums rack's pick is every voice's, a voice's own
+        wins). An auto fx move on a decay
         closes it by its amount (the knob times 1 - the move), read here
         for the block about to be rendered, from the loop frame the player
         starts it at (the bar's own grid under a break) to the one it ends
@@ -2745,7 +3131,9 @@ class LiveAudio:
             r = float(racks[ch].amounts.get("decayrnd", 0.0))
             m = moves.get(f"afx_{ch}_decayrnd") if moves else None
             return max(r, m) if m else r
-        sec, song, rsec, rsong = {}, {}, {}, {}
+        def echo(ch):                                 # the decay echo's pick, as bars
+            return decay_echo_bars(racks[ch].amounts.get("decayecho", 0.0))
+        sec, song, rsec, rsong, esec, esong = {}, {}, {}, {}, {}, {}
         for s in STEM_CHANNELS:
             d = knob(s)
             if d < DECAY_OFF:
@@ -2757,7 +3145,12 @@ class LiveAudio:
                 rsong[s] = r                          # is higher
                 if s != "drums":
                     rsec[s] = r
-        bus, rbus = song.get("drums", 1.0), rsong.get("drums", 0.0)
+            e = echo(s)
+            if e > 0.0:
+                esong[s] = e
+                if s != "drums":
+                    esec[s] = e
+        bus, rbus, ebus = song.get("drums", 1.0), rsong.get("drums", 0.0), esong.get("drums", 0.0)
         for v in VOICES:
             d = min(bus, knob(v))
             if d < DECAY_OFF:
@@ -2765,7 +3158,10 @@ class LiveAudio:
             r = max(rbus, rnd(v))
             if r > 0.0:
                 rsec[v] = r
-        return sec, song, rsec, rsong
+            e = echo(v) or ebus
+            if e > 0.0:
+                esec[v] = e
+        return sec, song, rsec, rsong, esec, esong
 
     def _tape_weight(self, ab):
         """The tape's gain under the pedal: equal power against the section,
@@ -2788,22 +3184,42 @@ class LiveAudio:
         return r
 
     def _dsp_block(self, x, now):
-        """One block (2, bs) in, one block out: the radio into the input,
-        analysis tap, the live rack, sync delay (changed with a one-block
-        crossfade), the section and the song through the stem racks with
-        F1-F4 gates, the loop through its own, gain (ramped), limiter."""
+        """One block in (two rows per input pair), one block out (2, bs),
+        or (4, bs) with outputs 3 and 4 open: the input pairs mixed
+        (_inputs), the radio into the tape's, analysis tap, the live rack,
+        sync delay (changed with a one-block crossfade), the pedal, the
+        straight inputs, the section and the song through the stem racks
+        with F1-F4 gates, the loop through its own, gain (ramped), limiter;
+        what outputs 3 and 4 carry is picked up on the way (_aux_plan)."""
         bs, sr, ramp = self.block, self.sr, self._ramp
         pg = self._ping
-        # the radio (gacha_radio): added to the input before anything reads
-        # it, so it is the tape from here on (out of the round-trip test)
+        raw = x
+        x, direct, dry = self._inputs(raw)
+        # the radio (gacha_radio): added to the tape's mix before anything
+        # reads it, so it is the tape from here on, in the takes as well (out
+        # of the round-trip test)
         rb = self.radio.block(bs) if pg is None else None
+        # the meters (METERS), while the window asks for them: this block's
+        # peaks gathered as the sounds pass, set against the fall at the end
+        pk = {} if self.meters else None
         if rb is not None:
-            x = x + rb
+            if pk is not None:
+                pk["radio"] = float(np.abs(rb).max())
+            rb = self._eq_radio.process(rb)           # its EQ (in_eq), before it joins the tape
+            x = rb if x is None else x + rb
+            dry = rb if dry is None else dry + rb
+        if x is None:
+            x = np.zeros((2, bs), np.float32)
         self.in_peak = float(np.abs(x).max()) if x.size else 0.0
+        if direct is not None:
+            self.in_peak = max(self.in_peak, float(np.abs(direct).max()))
         mono = x.mean(axis=0).astype(np.float32, copy=False)
-        dry = x.copy()
-        if pg is not None and pg["state"] in ("sending", "listen"):   # the echo, dry input
-            pg["buf"].append(dry)          # from the block after the burst's first one
+        dry = np.zeros((2, bs), np.float32) if dry is None else dry.copy()
+        if pg is not None and pg["state"] in ("sending", "listen"):   # the echo: every input
+            echo = raw[:2].copy()          # as it came, whichever pair the cable is in
+            for k in range(1, min(IN_PAIRS, raw.shape[0] // 2)):   # (not a loopback's copy)
+                echo += raw[2 * k:2 * k + 2]
+            pg["buf"].append(echo)         # from the block after the burst's first one
             if len(pg["buf"]) * bs >= sr:                 # a second is plenty
                 self._ping = None
                 self._ping_finish(pg)
@@ -2848,12 +3264,30 @@ class LiveAudio:
         if pg is not None:
             y = y * 0.0          # round-trip test: no input to the output, or the
                                  # cable feeds the burst back round and round
+        elif direct is not None:
+            y = y + direct       # the inputs not with the tape: after the pedal, as they are
         # the performance recording (gacha_showrec): the master and the
         # buses of this block, gathered as they pass, handed over at the end
         show = self._show
         cap = np.zeros((SHOW_ROWS, bs), np.float32) if show is not None else None
         if cap is not None:
             cap[2:4] = y
+        if pk is not None:
+            pk["live"] = float(np.abs(y).max())
+        # outputs 3 and 4: each source ticked for one is added to it as it
+        # passes, in mono, and stays out of outputs 1-2 when that output
+        # takes it away (`moved`); the recording's buses are whole either way
+        of, moved = self._aux_plan()
+        aux = np.zeros((2, bs), np.float32) if self.n_out >= 4 else None
+
+        def send(name, blk):
+            for o in of[name]:
+                aux[o] += 0.5 * (blk[0] + blk[1])
+        vsend = []                                    # the voices sent: (voice, block, moved)
+        if "live" in of:
+            send("live", y)
+            if "live" in moved:
+                y = np.zeros((2, bs), np.float32)
         # the MIDI out's window: hits are listed this far ahead of the block,
         # so a note can leave before the block it sits in is even rendered
         mo = self.midi_out
@@ -2865,7 +3299,7 @@ class LiveAudio:
         self.player.quant = self.quant
         self.player.out_lat = out_lat                 # a Link bar is placed as heard
         pd, sd = self.player.dec, self.song.dec
-        pd.values, sd.values, pd.rand, sd.rand = self._decay_values()
+        pd.values, sd.values, pd.rand, sd.rand, pd.echo, sd.echo = self._decay_values()
         t_block = time.perf_counter()
         sec = self.player.block(bs, now, ramp)
         rz, fz = self.player.riser, self.freeze       # a riser break: the master freeze, driven
@@ -2976,6 +3410,12 @@ class LiveAudio:
             if pad is not None:
                 blk = blk + pad
             blk = rack.process(blk)
+            if pk is not None:
+                pk[v] = float(np.abs(blk).max())
+            if v in of:                               # to output 3 or 4, under F1 below
+                vsend.append((v, blk, v in moved))
+                if v in moved:                        # ...and out of the kit's bus for it
+                    continue
             bus = blk if bus is None else bus + blk
         burst = sec.get("burst")                    # the bursts: into the events
         for si, stem in enumerate(STEM_CHANNELS):   # rack, but not under A/B
@@ -2993,13 +3433,29 @@ class LiveAudio:
             blk = self.racks[stem].process(blk)
             on = 1.0 if self.on.get(stem, True) else 0.0
             cur = self._stem_gain.get(stem, on)
+            gate = None
             if cur != on:                                # F1-F4: a ramp, no click
-                blk = blk * self._gate(cur, on, bs, sw_off)
+                gate = self._gate(cur, on, bs, sw_off)
+                blk = blk * gate
                 self._stem_gain[stem] = on
-            elif not on:
+            away = None                                  # the voices gone to outputs 3 and 4
+            if vsend and stem == "drums" and (on or gate is not None):
+                for v, vb, gone in vsend:                # under F1 like the kit they belong to
+                    if gate is not None:
+                        vb = vb * gate
+                    send(v, vb)
+                    if gone:
+                        away = vb if away is None else away + vb
+            if gate is None and not on:
                 continue
+            if pk is not None:
+                pk[stem] = float(np.abs(blk).max())
             if cap is not None:
-                cap[4 + 2 * si:6 + 2 * si] = blk
+                cap[4 + 2 * si:6 + 2 * si] = blk if away is None else blk + away
+            if stem in of:
+                send(stem, blk)
+                if stem in moved:
+                    continue
             y = y + blk
         # the loop (gacha_loop): a file from the disk kept on the section's
         # bar, or the live clock's with no section, through its own rack;
@@ -3009,9 +3465,14 @@ class LiveAudio:
         blk = lp.block(bs, now, out_lat, self.player, self.metro.anchor, self.metro.beat_s)
         if blk is not None or not rack.idle:               # a tail rings on after a stop
             blk = rack.process(np.zeros((2, bs), np.float32) if blk is None else blk)
+            if pk is not None:
+                pk[LOOP] = float(np.abs(blk).max())
             if cap is not None:
                 cap[4 + 2 * len(STEM_CHANNELS):6 + 2 * len(STEM_CHANNELS)] = blk
-            y = y + blk
+            if LOOP in of:
+                send(LOOP, blk)
+            if LOOP not in moved:
+                y = y + blk
         # the freeze (gacha_freeze): the whole mix held on the instant of the
         # press, the live mix crossfaded out under the cloud and back on the
         # let-go; a ring write while idle, out of the round-trip test
@@ -3038,19 +3499,36 @@ class LiveAudio:
                         base + off / sr, gate)
                 self.midi_sent += 1
         if pg is None:
-            mt.render(y)
+            if "click" in of:                         # the click to output 3 or 4: a headphone's
+                blk = np.zeros((2, bs), np.float32)
+                mt.render(blk)
+                send("click", blk)
+                if "click" not in moved:
+                    y = y + blk
+            else:
+                mt.render(y)
         # master inserts (VST3 plugins): after the racks, before the gain and
         # the limiter, kept out of the round-trip test so its burst stays clean;
         # nothing at all is done here while no plugin is loaded
         ins = self.inserts
         if ins is not None and ins.items and pg is None:
             y = ins.process(y, sr)
+        # the main pair's EQ (out_eq["main"]): after the inserts, before the
+        # main volume and the limiter, which holds what a boost adds; flat,
+        # nothing is run. Out of the round-trip test like the inserts
+        if pg is None:
+            y = self._eq_main.process(y)
         target = 0.0 if self.mute else float(self.gain)
-        if target != self._gain_now:
-            y = y * np.linspace(self._gain_now, target, bs, dtype=np.float32)
+        if target != self._gain_now:                  # the main volume: outputs 3 and 4 too
+            g = np.linspace(self._gain_now, target, bs, dtype=np.float32)
+            y = y * g
+            if aux is not None:
+                aux *= g
             self._gain_now = target
         elif self._gain_now != 1.0:
             y = y * self._gain_now
+            if aux is not None:
+                aux *= np.float32(self._gain_now)
         y = np.ascontiguousarray(y, dtype=np.float32)
         if pg is not None and pg["state"] in ("armed", "sending"):
             # the burst, spread over as many blocks as it needs; listening
@@ -3066,7 +3544,86 @@ class LiveAudio:
         if cap is not None:
             cap[0:2] = y
             show.push(cap, t_block + out_lat, now)
-        return y
+        out = y
+        if aux is not None:
+            out = np.empty((4, bs), np.float32)       # outputs 1-2, then 3 and 4
+            out[:2] = y
+            used = {o for s, outs in of.items() if s != AUX_MAIN for o in outs}
+            mains = of.get(AUX_MAIN, ())              # the outputs that carry the main pair
+            ag, reached = self.aux_gain, self._aux_g
+            for o in (0, 1):
+                # the output's own volume, under the main one: ramped over
+                # the block it changes in, nothing done at 1
+                g = max(0.0, float(ag[o])) if o < len(ag) else 1.0
+                cur = g if reached[o] is None else reached[o]
+                reached[o] = g
+                gr = np.linspace(cur, g, bs, dtype=np.float32) if g != cur else None
+                if gr is not None:
+                    aux[o] *= gr
+                elif g != 1.0:
+                    aux[o] *= np.float32(g)
+                a = aux[o:o + 1]                      # each through its EQ (out_eq), then a
+                if o in used:                         # limiter of its own
+                    a = self._eq_aux[o].process(a)
+                    a = self._aux_lim[o].process(a, sr, reset=False)
+                    np.clip(a, -1.0, 1.0, out=a)
+                row = a[0]
+                if o in mains:
+                    # the main pair's own side (3 the left, 4 the right) as
+                    # outputs 1-2 get it: past the output's limiter, it has
+                    # been through the master's; at a volume of 1 and with
+                    # the output's EQ flat, the same samples. The output's
+                    # EQ shapes this copy too (a second filter on the same
+                    # gains): what a boost adds here has no limiter after
+                    # it, only the clip
+                    m = y[o]
+                    m = m * gr if gr is not None else m if g == 1.0 else m * np.float32(g)
+                    row = row + self._eq_copy[o].process(m[None, :])[0]
+                    np.clip(row, -1.0, 1.0, out=row)
+                out[2 + o] = row
+            self.aux_peak = (float(np.abs(out[2]).max()), float(np.abs(out[3]).max()))
+        if pk is not None:
+            # the meters: the pairs as they came in (_inputs), the outputs as
+            # the driver gets them; each one this block's peak, or its fall
+            lv = self._lv
+            if lv is None:
+                lv = self._lv = dict.fromkeys(METERS, 0.0)
+            pk.update(zip(METERS, self.in_peaks))
+            pk["main"] = self.out_peak
+            if aux is not None:
+                pk["out3"], pk["out4"] = self.aux_peak
+            fall = self._lv_fall
+            for name in METERS:
+                p, v = pk.get(name, 0.0), lv[name] * fall
+                lv[name] = p if p > v else v if v > 1e-6 else 0.0
+            self.levels = tuple(lv[name] for name in METERS)
+        elif self._lv is not None:                    # no longer asked for: at rest
+            self._lv, self.levels = None, (0.0,) * len(METERS)
+        # the glitch test (gacha_glitch.ToneTest): everything above was made
+        # as ever, the load is the show's, and a steady tone goes out in its
+        # place on every output, under the main volume; the inputs are
+        # listened to for it coming back
+        gt = self.glitch
+        if gt.on or gt.active:
+            if gt.on and not gt.active:
+                self._test_begin()
+            gt.listen(raw)
+            out = gt.mix(out, target)
+        # the sound itself, watched (gacha_glitch.LoopWatch): this block as
+        # the driver gets it, against the copy of outputs 1-2 an interface's
+        # loopback pair brings back; it cannot lag by more than the
+        # driver's own latencies, and a little
+        lw = self.watch
+        lw.max_lag = int(0.0015 * self.buffer_ms * sr) + 2 * bs
+        lw.feed(raw, out)
+        return out
+
+    def _test_begin(self):
+        """The glitch test starts: the tone from its zero, the counts from here."""
+        self.glitch.begin()
+        self.cad.mark()
+        self._test0 = {"t": time.monotonic(), "late": self.late, "over": self.cad.over,
+                       "xruns": self.dropped + self.underruns}
 
 
 if __name__ == "__main__":                      # quick check from a terminal

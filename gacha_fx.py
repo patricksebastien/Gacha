@@ -49,6 +49,29 @@ time because the samples are. The drums rack's knob is every voice's, a
 voice's own counts when it is higher; one-shots and pads fired by hand
 are left alone.
 
+The decay echo, the row under that one, is a pick and no amount: the dub
+throw on what the decay cuts very short. A sample whose decay comes out at
+or under the "short under" setting (60 ms: the shorter half of what the
+decay random cuts, or a decay knob held that low) is caught as it starts,
+the blip as it sounds, and comes back at the picked time of the bar
+(DECAY_ECHO_TIMES: a 64th, a buzz, to 8 bars), "repeats" times, each
+quieter and by "tone" darker than the one before. One echo at a time per
+channel, and until it has rung out the channel's other samples wait (the
+ones that would start meanwhile stay silent, whole: the echo alone in
+their place) or, by the "others" setting, play on under it. Decay decides
+at each sample's start (Decay._enter), DecayEcho below holds the repeats,
+the players cut the blip and mix them in before the rack, so the rack's
+delay, reverb and filter work on the echo like on the hit.
+
+The EQ is a mixing desk's, three bands after the effects and before the
+pan and the volume (EQ_BANDS, Rack.eq): a low shelf at 120 Hz, a wide bell
+at 1 kHz, a high shelf at 6 kHz, each a gain from -15 to +15 dB, flat at 0.
+It shapes the channel as it goes into the mix, its delays and reverbs with
+it. A flat band is not run, so an EQ left alone costs nothing; a band in
+use is one pedalboard filter (about 6 microseconds a block, 10 for the
+three in a chain) whose gain follows the knob EQ_SLEW dB a second.
+eq_response() is the same curve as numbers, for the window to draw.
+
 Built on pedalboard plugins streamed block by block (`reset=False`) plus the
 engine's tanh saturator (gain-compensated, so drive gets denser, not louder)
 and a two-head delay-line pitch shifter of our own (pedalboard's PitchShift
@@ -75,8 +98,9 @@ import random
 from bisect import bisect_right
 
 import numpy as np
-from pedalboard import (Bitcrush, Chorus, Delay, LadderFilter, LowpassFilter,
-                        Phaser, Reverb)
+from scipy.signal import lfilter
+from pedalboard import (Bitcrush, Chorus, Delay, HighShelfFilter, LadderFilter, LowpassFilter,
+                        LowShelfFilter, PeakFilter, Pedalboard, Phaser, Reverb)
 
 # key, label, default, tooltip. Order = the chain order: the decay where the
 # samples are read, then filters first, then the tone shapers, then the
@@ -97,6 +121,15 @@ AUDIO_FX = [
                                       "sample. The drums knob is every voice's, a voice's own "
                                       "counts when it is higher; one-shots and pads are left "
                                       "alone"),
+    ("decayecho", "decay echo", 0.0, "The dub throw on what the decay cuts very short (the decay "
+                                     "random's shortest, or a decay knob held that low): such a "
+                                     "blip is caught as it starts and comes back at this time of "
+                                     "the bar, following the tempo (1/64 a buzz, 3/16 the dotted "
+                                     "eighth, up to 8 bars), each repeat quieter and darker, one "
+                                     "echo at a time; until it has rung out the channel's other "
+                                     "samples wait (or play on: the settings, with how short is "
+                                     "short, the repeats and the tone). Before the effects. The "
+                                     "drums pick is every voice's, a voice's own wins"),
     ("highpass", "highpass", 0.0, "Ladder highpass sweeping up from 20 Hz to 8 kHz; "
                                   "thins the sound to a whisper at full"),
     ("lowpass", "lowpass", 0.0, "Ladder lowpass sweeping down from 20 kHz to 150 Hz, "
@@ -131,8 +164,10 @@ AUDIO_FX = [
                         "narrowing towards the side it goes"),
 ]
 BIPOLAR = {"pitch", "pan"}               # -1..1 knobs, off at 0 in the middle
-AT_SOURCE = {"decay", "decayrnd"}        # knobs the players apply where the samples are read
-                                         # (Decay below), off at their default
+AT_SOURCE = {"decay", "decayrnd", "decayecho"}   # knobs the players apply where the samples
+                                         # are read (Decay below), off at their default
+PICKS = {"decayecho"}                    # ...of which a pick from a list (DECAY_ECHO_TIMES), the
+                                         # knob's value the row picked, 0 the first (off)
 NOT_IN_CHAIN = {"pan"} | AT_SOURCE       # knobs of the rack that are no effect in its chain
                                          # (the pan is applied after the effects)
 CHANNELS = ("live", "drums", "layers", "chops", "events")   # live = the input through
@@ -147,6 +182,47 @@ LOOP = "loop"                            # the looped file's channel (gacha_loop
                                          # own, no stem (not under A/B, no F key)
 ALL_CHANNELS = CHANNELS + VOICES + (LOOP,)   # every rack there is
 PITCH_DEAD = 0.04                        # |pitch| below this = off (knob centre)
+# the EQ of a rack (Rack.eq, a gain in dB per band, flat at 0), a mixing
+# desk's three bands after the effects: (key, label, kind, Hz, Q), a shelf's
+# frequency the middle of its slope
+EQ_BANDS = (("low", "low", "lowshelf", 120.0, 0.7071),
+            ("mid", "mid", "peak", 1000.0, 0.7071),
+            ("high", "high", "highshelf", 6000.0, 0.7071))
+EQ_DB = 15.0                             # a band's reach, up or down
+EQ_DEAD = 0.25                           # |dB| below this is flat: the band is not run at all
+EQ_SLEW = 300.0                          # dB a second: how fast a band follows its knob (the
+                                         # whole reach in 50 ms), so a jump never clicks
+EQ_CHUNK = 32                            # frames between two steps of a gain on its way
+EQ_TAIL = 0.05                           # s a band runs on at 0 dB before it is left out
+EQ_PRIME = 8192                          # frames: longer than any block a filter will be given
+
+
+def eq_response(gains, freqs, sr=48000):
+    """What the EQ does to each of `freqs` (Hz), in dB, with the bands at
+    `gains` ({band: dB}): the curve the window draws. The filters are the
+    cookbook's biquads (R. Bristow-Johnson), the ones pedalboard's shelves
+    and bell are made from, so this is the sound's own curve."""
+    z = np.exp(-2j * np.pi * np.asarray(freqs, dtype=np.float64) / sr)
+    h = np.ones(z.shape, dtype=np.complex128)
+    for key, _l, kind, hz, q in EQ_BANDS:
+        db = float(gains.get(key, 0.0))
+        if abs(db) < EQ_DEAD:
+            continue
+        a = 10.0 ** (db / 40.0)
+        w = 2.0 * np.pi * hz / sr
+        cs, al = np.cos(w), np.sin(w) / (2.0 * q)
+        if kind == "peak":
+            b = (1.0 + al * a, -2.0 * cs, 1.0 - al * a)
+            d = (1.0 + al / a, -2.0 * cs, 1.0 - al / a)
+        else:
+            s = 1.0 if kind == "lowshelf" else -1.0     # the high shelf: the low one mirrored
+            r = 2.0 * np.sqrt(a) * al
+            b = (a * ((a + 1) - s * (a - 1) * cs + r), s * 2.0 * a * ((a - 1) - s * (a + 1) * cs),
+                 a * ((a + 1) - s * (a - 1) * cs - r))
+            d = ((a + 1) + s * (a - 1) * cs + r, -s * 2.0 * ((a - 1) + s * (a + 1) * cs),
+                 (a + 1) + s * (a - 1) * cs - r)
+        h *= (b[0] + b[1] * z + b[2] * z * z) / (d[0] + d[1] * z + d[2] * z * z)
+    return 20.0 * np.log10(np.maximum(np.abs(h), 1e-9))
 
 
 def pan_gains(p):
@@ -253,7 +329,7 @@ class PitchShifter:
         return out
 
 
-# the effects' settings, one for every channel's rack (the Audio FX tab's
+# the effects' settings, one for every channel's rack (the AudioFX tab's
 # block under the racks): what the knob in the grid does not say. A row:
 # (ident, effect key, label, kind, lo, hi, default, suffix, what); kind
 # "int" a whole number, "dbl" one decimal, "list" a menu, lo the (name,
@@ -264,6 +340,12 @@ DELAY_TIMES = [("1/32", 1 / 32), ("1/16", 1 / 16), ("1/12", 1 / 12), ("1/8", 1 /
                ("1 bar", 1.0)]
 REV_TIMES = [("1/64", 1 / 64), ("1/32", 1 / 32), ("1/16", 1 / 16), ("1/8", 1 / 8),
              ("1/4", 1 / 4), ("1/2", 1 / 2), ("1 bar", 1.0)]
+# the decay echo row's picks: the echo's time as a fraction of the bar (bars past 1)
+DECAY_ECHO_TIMES = [("off", 0.0), ("1/64", 1 / 64), ("1/32", 1 / 32), ("1/16", 1 / 16),
+                    ("1/8", 1 / 8), ("3/16", 3 / 16), ("1/4", 1 / 4), ("3/8", 3 / 8),
+                    ("1/2", 1 / 2), ("1 bar", 1.0), ("2 bars", 2.0), ("4 bars", 4.0),
+                    ("8 bars", 8.0)]
+ECHO_OTHERS = [("wait", 1.0), ("play on", 0.0)]
 FX_SETTINGS = [
     ("hp_res", "highpass", "resonance", "int", 0, 100, 60, " %",
      "how much the ladder rings at its cutoff with the knob up; 0 none, 100 a whistle"),
@@ -323,6 +405,22 @@ FX_SETTINGS = [
     ("dec_shape", "decay", "shape", "int", 0, 100, 50, " %",
      "how the sample closes over that time: 0 a pluck, falling from the start; 50 a "
      "straight fade; 100 a gate, held full and cut at the end"),
+    # the decay echo's (their MIDI rows are at the table's end: gacha.ECHO_SETTINGS)
+    ("echo_short", "decayecho", "short under", "int", 10, 500, 60, " ms",
+     "how short a sample's decay must come out for the echo to catch it: 60 ms is the shorter "
+     "half of what the decay random cuts, 10 only its clicks, 500 nearly anything a decay "
+     "touches"),
+    ("echo_reps", "decayecho", "repeats", "int", 1, 16, 4, "",
+     "how many times the blip comes back, each quieter down to a faint last one; the channel "
+     "is free again after that many times the echo's time (8 bars at the most, so a long "
+     "time has fewer)"),
+    ("echo_tone", "decayecho", "tone", "int", 0, 100, 30, " %",
+     "how much darker each repeat is than the one before: 0 every repeat as bright as the "
+     "blip, 100 a tape echo sinking into the floor"),
+    ("echo_others", "decayecho", "others", "list", ECHO_OTHERS, None, "wait", "",
+     "what the channel's other samples do while an echo rings: wait (the ones that would "
+     "start meanwhile stay silent, the echo alone in their place, back whole once it has "
+     "rung out) or play on (the echo over the pattern; still one echo at a time)"),
 ]
 FX_SET = {ident: (dict(lo)[default] if kind == "list" else float(default))
           for ident, _fx, _l, kind, lo, _hi, default, _s, _w in FX_SETTINGS}
@@ -378,6 +476,37 @@ def decay_env(age, until, d, sr):
     return g.astype(np.float32)
 
 
+DECAY_ECHO_MAX = 8.0     # bars: an echo never rings (nor keeps its channel waiting) longer
+DECAY_ECHO_FIRST = 0.7   # the first repeat's level against the blip's...
+DECAY_ECHO_LAST = 0.12   # ...and the last one's, the ones between at even ratios
+DECAY_ECHO_START = 0.002 # s: a read that comes into a sample this far in at the most caught its start
+DECAY_ECHO_AGAIN = 0.06  # s: the same sample come into again this soon is the same hit (the
+                         # stretch reads a start in two grains)
+DECAY_ECHO_KEEP = 1.0    # s (and four times the sample's length) a waiting sample's mark outlives
+                         # its echo: it stays silent to its end, then the mark is void
+PLAYS, WAITS, THROWN = 0, 1, 2   # a sample under the decay echo: as ever; silent, an echo rings;
+                                 # the one the echo took (it closes for good, no reopening)
+
+
+def decay_echo_bars(v):
+    """The decay echo row's pick (a rack's amounts["decayecho"]: the index
+    into DECAY_ECHO_TIMES) as bars; 0 off."""
+    i = int(round(float(v)))
+    return DECAY_ECHO_TIMES[i][1] if 0 < i < len(DECAY_ECHO_TIMES) else 0.0
+
+
+def decay_echo_levels(bars):
+    """The repeats of an echo `bars` long a time: their levels against the
+    blip, as many as the repeats setting says and DECAY_ECHO_MAX has room
+    for, from DECAY_ECHO_FIRST down to DECAY_ECHO_LAST at even ratios."""
+    reps = int(max(1, min(16, round(float(FX_SET.get("echo_reps", 4.0))))))
+    reps = max(1, min(reps, int(DECAY_ECHO_MAX / max(1e-6, bars) + 1e-9)))
+    if reps == 1:
+        return [DECAY_ECHO_FIRST]
+    q = (DECAY_ECHO_LAST / DECAY_ECHO_FIRST) ** (1.0 / (reps - 1))
+    return [DECAY_ECHO_FIRST * q ** k for k in range(reps)]
+
+
 class Onsets:
     """Where a stem's samples start, as Decay reads it: for the frames from
     one start up to the next, `lo` that start and `hi` the next, row by row
@@ -386,8 +515,10 @@ class Onsets:
     picked, and `u`, how far its decay closes then; `wrap` is the row of a
     loop's last sample, whose ringing round the loop's end is row 0 (the
     two rows one sample, one draw), None in a table that does not loop;
-    `last` the row the plain read was in when it was last asked."""
-    __slots__ = ("lo", "hi", "lol", "hil", "c", "u", "wrap", "last")
+    `last` the row the plain read was in when it was last asked. The decay
+    echo's marks, None until one is made: `b` a row's (PLAYS, WAITS,
+    THROWN) and `e` the frame of the player's clock it is void from."""
+    __slots__ = ("lo", "hi", "lol", "hil", "c", "u", "wrap", "last", "b", "e")
 
     def __init__(self, starts, loop=False):
         self.lo = np.ascontiguousarray(starts[:-1], np.int64)
@@ -400,6 +531,7 @@ class Onsets:
         if loop:
             self.c[0], self.u[0] = self.c[k - 1], self.u[k - 1]
         self.last = None
+        self.b = self.e = None
 
 
 def onset_table(frames, n=None):
@@ -436,7 +568,18 @@ class Decay:
     when a forward read of the loop enters the sample (`fresh`: the
     player's own read, a stretch's grain from its new half on, a song),
     so each pass is another; a repeat, a break's slices, the fragments
-    read the draws as they are."""
+    read the draws as they are. A stretch's grains are followed row by
+    row (_cross), so each sample is entered once per pass at any speed.
+
+    The decay echo (`echo`, {stem: its time in bars}, set per block too;
+    `bar`, a bar in output frames, by the player): the same forward read
+    coming into a sample at its start decides (_enter, with `at`, the
+    output frame of the block the read's first frame sounds at): its decay
+    short enough and no echo ringing on the stem, it is thrown (`throws`,
+    for the player to cut the blip and start DecayEcho; `busy`, the frame
+    of the clock the echo has rung out at); an echo ringing, it waits,
+    silent to its end (Onsets.b, .e), or plays on by the others setting.
+    The clock is output frames, counted by begin(bs)."""
 
     def __init__(self, sr):
         self.sr = int(sr)
@@ -448,23 +591,48 @@ class Decay:
         self._now = {}                    # stem -> (knob, random) reached, while either is on
         self._blk = {}                    # stem -> (knob at the block's start, at its end,
                                           #          random at its start, at its end)
+        self.echo = {}                    # stem -> its decay echo's time in bars, set per block
+        self.bar = 0.0                    # a bar in output frames (the player's, per block)
+        self.clock = 0                    # output frames before this block's first
+        self._bs = 0
+        self.busy = {}                    # stem -> the frame of the clock its echo has rung out at
+        self.throws = []                  # this block's: (stem, row, output frame of the block
+                                          #                its sample starts at, decay, bars)
+        self._thrown = {}                 # stem -> (row, frame of the clock): its last throw
+        self._marked = {}                 # stem -> the frame its table's last mark is void from
 
-    def begin(self):
-        """Once per block, before the reads: the stems the decay or its
-        random is on for, or still on its way off."""
+    def begin(self, bs=0):
+        """Once per block (`bs` its frames, the clock's), before the reads:
+        the stems the decay or its random is on for, or still on its way
+        off, or that an echo holds."""
+        self.clock += self._bs
+        self._bs = int(bs)
+        if self.throws:
+            self.throws = []
+        if self.busy:
+            for name in [n for n, end in self.busy.items() if end <= self.clock]:
+                del self.busy[name]
+        if self._marked:
+            for name in [n for n, end in self._marked.items() if end <= self.clock]:
+                del self._marked[name]
+                t = self.tables.get(name)
+                if t is not None:
+                    t.b = t.e = None
         vals, rnd, now = self.values, self.rand, self._now
-        if not vals and not rnd and not now:
+        held = self.busy or self._marked
+        if not vals and not rnd and not now and not held:
             if self._blk:
                 self._blk = {}
             return
         blk = {}
-        for name in set(vals) | set(rnd) | set(now):
+        for name in set(vals) | set(rnd) | set(now) | set(self.busy) | set(self._marked):
             d = float(vals.get(name, 1.0))
             d = 1.0 if d >= DECAY_OFF else max(0.0, d)
             r = min(1.0, float(rnd.get(name, 0.0)))
             r = r if r >= DECAY_RAND_OFF else 0.0
             d0, r0 = now.get(name, (1.0, 0.0))
-            if d < 1.0 or r > 0.0 or d0 < 1.0 or r0 > 0.0:
+            if d < 1.0 or r > 0.0 or d0 < 1.0 or r0 > 0.0 or name in self.busy \
+                    or name in self._marked:
                 blk[name] = (d0, d, r0, r)
         self._blk = blk
         self._now = {name: (d, r) for name, (_d0, d, _r0, r) in blk.items() if d < 1.0 or r > 0.0}
@@ -496,23 +664,100 @@ class Decay:
         if j == t.wrap:
             t.c[0], t.u[0] = t.c[j], t.u[j]
 
-    def _cross(self, t, j, k0):
-        """The rows `j` of a forward read's frames: every sample it enters
-        from frame `k0` on draws anew (k0 0: from where the read before it
-        left off, `t.last`)."""
+    def _cross(self, name, t, j, k0, idx, at, st):
+        """The rows `j` of a forward read's frames `idx`: every sample it
+        comes into is entered, from where the read before it left off
+        (`t.last`). `k0` 0: the plain read, frames in a row from block to
+        block. Above 0: a stretch's grain, whose frames overlap the grain
+        before's (slower than the section) or leave a gap after it
+        (faster), so its rows are followed by name: the ones past the last
+        row entered, each once, none missed."""
         if k0 <= 0:
-            ref, seq = t.last, j
+            ref = t.last
             t.last = int(j[-1])
-        elif k0 < len(j):
-            ref, seq = int(j[k0 - 1]), j[k0:]
-        else:
+            first = int(j[0])
+            if first != ref:
+                self._enter(name, t, first, int(idx[0]) - t.lol[first], at, st)
+            if first != t.last:
+                for p in (np.flatnonzero(j[1:] != j[:-1]) + 1).tolist():
+                    row = int(j[p])
+                    self._enter(name, t, row, int(idx[p]) - t.lol[row], at + p, st)
             return
-        first = int(seq[0])
-        if first != ref:
-            self._draw(t, first)
-        if first != int(seq[-1]):
-            for row in seq[1:][seq[1:] != seq[:-1]].tolist():
-                self._draw(t, row)
+        pos = [0]
+        if int(j[0]) != int(j[-1]):
+            pos += (np.flatnonzero(j[1:] != j[:-1]) + 1).tolist()
+        rows = [int(j[p]) for p in pos]
+        if t.last in rows:                # the rows up to it were entered by the grains before
+            i = len(rows) - rows[::-1].index(t.last)
+            pos, rows = pos[i:], rows[i:]
+        for p, row in zip(pos, rows):
+            self._enter(name, t, row, int(idx[p]) - t.lol[row], at + p, st)
+        if rows:
+            t.last = rows[-1]
+
+    def _enter(self, name, t, j, age, k, st):
+        """A forward read comes into row `j` of stem `name`, `age` frames
+        into the sample, at output frame `k` of the block. The sample draws
+        anew (the decay random), then the decay echo decides what it is:
+        thrown (at its start, its decay short, no echo ringing), waiting
+        (an echo ringing and the others waiting), or a sample as ever."""
+        if t.wrap is not None and j == 0:
+            return                        # the last sample ringing round the loop's end: no new one
+        now = self.clock + k
+        end = self.busy.get(name)
+        ringing = end is not None and end > now
+        if ringing:                       # the hit the echo took, read again (a second grain)?
+            th = self._thrown.get(name)
+            if th is not None and th[0] == j and now - th[1] < DECAY_ECHO_AGAIN * self.sr:
+                return
+        if st[2] > 0.0 or st[3] > 0.0:
+            self._draw(t, j)
+        bars = self.echo.get(name, 0.0)
+        if not ringing and bars <= 0.0:
+            if t.b is not None:
+                self._mark(name, t, j, PLAYS, 0)
+            return
+        wait = float(FX_SET.get("echo_others", 1.0)) >= 0.5
+        mark = PLAYS
+        if ringing:
+            mark = WAITS if wait else PLAYS
+        elif self.bar > 0.0 and age <= DECAY_ECHO_START * self.sr:
+            dj = self._knob(t, j, st[1], st[3])
+            T = decay_time(dj)
+            if dj < DECAY_OFF and T <= float(FX_SET.get("echo_short", 60.0)) / 1000.0:
+                n = len(decay_echo_levels(bars))
+                blip = min(int(T * self.sr) + 1, t.hil[j] - t.lol[j])
+                end = self.busy[name] = now + int(n * bars * self.bar) + blip
+                self._thrown[name] = (j, now)
+                self.throws.append((name, j, k, dj, bars))
+                mark = THROWN if wait else PLAYS
+        if mark != PLAYS or t.b is not None:
+            keep = 4 * (t.hil[j] - t.lol[j]) + int(DECAY_ECHO_KEEP * self.sr)
+            self._mark(name, t, j, mark, (end or now) + keep)
+
+    def _mark(self, name, t, j, mark, until):
+        """Row `j` of `t` is `mark` until frame `until` of the clock."""
+        if t.b is None:
+            t.b = np.zeros(len(t.lol), np.int8)
+            t.e = np.zeros(len(t.lol), np.int64)
+        t.b[j], t.e[j] = mark, until
+        if j == t.wrap:                   # its ringing round the loop's end with it
+            t.b[0], t.e[0] = mark, until
+        if mark != PLAYS and until > self._marked.get(name, 0):
+            self._marked[name] = until
+
+    def _held(self, g, t, j, age, until, st, m, rnd):
+        """The gain `g` of rows `j` with the decay echo's marks on it: a
+        waiting sample silent; the one an echo took closing for good, no
+        reopening before the next start (it waits) but shut by it."""
+        f = np.where(t.e[j] > self.clock, t.b[j], PLAYS)
+        if not f.any():
+            return g
+        th = f == THROWN
+        if th.any():
+            shut = np.minimum(until * (1.0 / self._reopen), 1.0)
+            g = np.where(th, self._env(age, None, st, m, t if rnd else None, j) * shut, g)
+        return np.where(f == WAITS, 0.0, g).astype(np.float32, copy=False)
 
     def _one(self, age, until, d, r, t, j):
         dj = self._knob(t, j, d, r)
@@ -532,23 +777,25 @@ class Decay:
             g = np.where(age <= np.arange(m), g, mix).astype(np.float32, copy=False)
         return g
 
-    def gain(self, name, idx, run=None, fresh=None):
+    def gain(self, name, idx, run=None, fresh=None, at=0):
         """The gain for stem `name` read at frames `idx` (ints inside the
         table's span), or None: nothing to do (the knobs at rest, no start
         known, a sample left whole). `run`: (first frame, count) when the
         frames are that many in a row (`idx` may then be None); the answer
         is the same, sooner. `fresh`: the frames are a forward read of new
         ground from that one on (0: the whole read, going on from the one
-        before), so the samples it enters draw anew for the decay random;
-        None: any other read, the draws as they are."""
+        before), so the samples it enters draw anew for the decay random
+        and the decay echo decides on them, `at` the output frame of the
+        block the read's first frame sounds at; None: any other read, the
+        draws and the marks as they are."""
         st = self._blk.get(name)
         t = self.tables.get(name) if st is not None else None
         if t is None:
             return None
         d0, d1, r0, r1 = st
         rnd = r0 > 0.0 or r1 > 0.0
-        if not rnd:
-            fresh = None
+        if not rnd and name not in self.echo and name not in self.busy and t.b is None:
+            fresh = None                               # nothing is decided at a start
         if run is not None:
             i0, m = run
             if m > len(self._ar):
@@ -559,10 +806,13 @@ class Decay:
             if ahead > 0:                              # no start inside: one sample
                 if fresh is not None:                  # ...entered at the run's first frame?
                     if j != t.last:
-                        self._draw(t, j)
+                        self._enter(name, t, j, i0 - t.lol[j], at, st)
                     t.last = j
                     fresh = None
                 if d0 == d1 and r0 == r1:              # the knobs at rest
+                    mark = int(t.b[j]) if t.b is not None and t.e[j] > self.clock else PLAYS
+                    if mark == WAITS:
+                        return 0.0                     # that sample waits for an echo
                     dj = self._knob(t, j, d1, r1)
                     if dj >= DECAY_OFF:
                         return None                    # that sample is whole
@@ -570,14 +820,29 @@ class Decay:
                     near = ahead < self._reopen
                     if not near and age0 >= decay_time(dj) * self.sr:
                         return 0.0                     # that sample has closed
+                    if mark == THROWN:                 # the echo's: no reopening, shut by the next start
+                        g = decay_env(age0 + ar, None, dj, self.sr)
+                        if near:
+                            g *= np.minimum(((t.hil[j] - i0) - ar) * (1.0 / self._reopen),
+                                            1.0).astype(np.float32)
+                        return g
                     return decay_env(age0 + ar, (t.hil[j] - i0) - ar if near else None,
                                      dj, self.sr)
             if idx is None:
                 idx = i0 + ar
         j = np.searchsorted(t.hi, idx, "right")
         if fresh is not None:
-            self._cross(t, j, fresh)
-        return self._env(idx - t.lo[j], t.hi[j] - idx, st, idx.shape[-1], t if rnd else None, j)
+            self._cross(name, t, j, fresh, idx, at, st)
+        age, until, m = idx - t.lo[j], t.hi[j] - idx, idx.shape[-1]
+        g = self._env(age, until, st, m, t if rnd else None, j)
+        if t.b is not None:
+            g = self._held(g, t, j, age, until, st, m, rnd)
+        return g
+
+    def free(self):
+        """No echo holds a stem any more (a section landing: its first
+        samples play; the echoes themselves ring on in DecayEcho)."""
+        self.busy, self._thrown = {}, {}
 
     def clip(self, name):
         """For a one-shot into stem `name`: f(played, m) -> the gain of its
@@ -587,6 +852,98 @@ class Decay:
         if st is None or (st[0] >= 1.0 and st[1] >= 1.0):
             return None
         return lambda played, m: self._env(played + np.arange(m), None, st, m)
+
+
+class DecayEcho:
+    """The decay echo of one player: the blips Decay threw, coming back.
+    throw() cuts the blip out of the stem (the sample's first frames under
+    its decay, as it sounds) and plans its repeats, a time apart, at
+    decay_echo_levels(); mix() adds the ones due into the player's block,
+    each made from the one before through a one-pole lowpass (the tone
+    setting), so the echo sinks as it fades."""
+
+    def __init__(self, sr):
+        self.sr = int(sr)
+        self.voices = []                  # an echo with repeats to come: {name, clip, levels, k, at, D}
+        self.clips = {}                   # stem -> [(clip, played)]: the repeats sounding (played
+                                          #         < 0: it starts that many frames into the block)
+
+    @property
+    def on(self):
+        return bool(self.voices or self.clips)
+
+    def clear(self):
+        self.voices, self.clips = [], {}
+
+    def throw(self, dec, name, data, n, row, k, dj, bars, rate=1.0):
+        """The sample in `row` of stem `name` (`data`, (2, frames), a loop
+        `n` long or 0), starting at output frame `k` of this block with its
+        decay at `dj`, thrown into an echo `bars` a time (dec.bar output
+        frames a bar); `rate`: how fast the stem is read where it is heard
+        pitched by it (varispeed), 1 otherwise."""
+        t = dec.tables.get(name)
+        if t is None or data is None or dec.bar <= 0.0:
+            dec.busy.pop(name, None)
+            return
+        lo, hi = t.lol[row], t.hil[row]
+        full = int(decay_time(dj) * self.sr) + 1       # the blip to its last frame
+        L = max(1, min(full, hi - lo))
+        src = lo + np.arange(L)
+        src = src % n if n else np.clip(src, 0, data.shape[1] - 1)
+        blip = data[:, src] * decay_env(np.arange(L), None, dj, self.sr)
+        if L < full:                      # the next start came first: shut there, as the hit is
+            f = int(min(L, max(1.0, DECAY_REOPEN * self.sr)))
+            blip[:, L - f:] *= np.linspace(1.0, 0.0, f, dtype=np.float32)
+        if abs(rate - 1.0) > 1e-3 and L > 1:
+            p = np.arange(max(1, int(L / rate))) * rate
+            i = np.minimum(p.astype(np.int64), L - 2)
+            fr = (p - i).astype(np.float32)
+            blip = blip[:, i] * (1.0 - fr) + blip[:, i + 1] * fr
+        D = max(1.0, bars * dec.bar)
+        self.voices.append({"name": name, "clip": np.ascontiguousarray(blip, np.float32),
+                            "levels": decay_echo_levels(bars), "k": 0, "at": k + D, "D": D})
+
+    def mix(self, out, bs):
+        """This block's share of the echoes into `out` ({stem: (2, bs)}; a
+        stem without a block gets one)."""
+        if self.voices:
+            tone = max(0.0, min(1.0, float(FX_SET.get("echo_tone", 30.0)) / 100.0))
+            a = 0.0
+            if tone > 0.0:                # each repeat through a lowpass, 16 kHz down to 500 Hz
+                a = 1.0 - np.exp(-2.0 * np.pi * 16000.0 * (500.0 / 16000.0) ** tone / self.sr)
+            keep = []
+            for v in self.voices:
+                levels = v["levels"]
+                while v["k"] < len(levels) and v["at"] < bs:
+                    clip = v["clip"]
+                    if 0.0 < a < 1.0:
+                        clip = v["clip"] = lfilter([a], [1.0, a - 1.0], clip, axis=1).astype(np.float32)
+                    self.clips.setdefault(v["name"], []).append(
+                        (clip * np.float32(levels[v["k"]]), -int(v["at"])))
+                    v["k"] += 1
+                    v["at"] += v["D"]
+                v["at"] -= bs
+                if v["k"] < len(levels):
+                    keep.append(v)
+            self.voices = keep
+        for name in list(self.clips):
+            blk = out.get(name)
+            blk = np.zeros((2, bs), np.float32) if blk is None else blk.copy()
+            rest = []
+            for clip, k in self.clips[name]:
+                o, k = max(0, -k), max(0, k)
+                n = min(bs - o, clip.shape[1] - k)
+                if n > 0:
+                    blk[:, o:o + n] += clip[:, k:k + n]
+                if o >= bs:
+                    rest.append((clip, bs - o))           # still to start: that much nearer
+                elif k + n < clip.shape[1]:
+                    rest.append((clip, k + n))
+            out[name] = blk
+            if rest:
+                self.clips[name] = rest
+            else:
+                del self.clips[name]
 
 
 class ReverseDelay:
@@ -660,6 +1017,96 @@ class ReverseDelay:
         return y
 
 
+class Eq:
+    """Three bands of EQ (EQ_BANDS) on a stream of blocks: a low shelf, a
+    bell, a high shelf, each at the gain of its entry in `gains` (dB, set
+    from any thread). A rack has one after its effects and before its pan;
+    the main pair and outputs 3 and 4 have theirs in gacha_audio.
+
+    A band at 0 (within EQ_DEAD) is not run at all, so a flat EQ costs
+    nothing and changes no sample. One in use follows its knob EQ_SLEW dB
+    a second, its gain stepped every EQ_CHUNK frames while it moves
+    (whatever the block size: a step a block would be heard as a zipper
+    under a bass note); it comes in at 0 dB, where it is the wire, and
+    goes out through 0 dB, kept running EQ_TAIL seconds more until its
+    memory of the sound has died away, so it is clean for the next time:
+    no click either way. The bands running go as one chain, one call for
+    the three. `channels` is the stream's width (2, or 1 for an output of
+    its own): the filters are made for it."""
+
+    def __init__(self, sr, gains=None, channels=2):
+        self.sr, self.channels = int(sr), int(channels)
+        self.gains = gains if gains is not None else {k: 0.0 for k, *_ in EQ_BANDS}
+        self._now = {k: 0.0 for k, *_ in EQ_BANDS}    # the gain each band has reached
+        self._want = dict(self._now)                  # ...and is on its way to, this block
+        self._run = {}                                # the bands running -> frames left once at 0
+        self._plug = {}                               # band -> its filter, built on first use
+        self._chain = {}                              # the bands in use -> those filters in a row
+
+    def process(self, y):
+        """(channels, n) float32 in, the same out; `y` itself while flat."""
+        run = self._run
+        if not run and not any(self.gains.values()):
+            return y                                       # flat, and no band on its way out
+        now, want, n = self._now, self._want, y.shape[1]
+        live, moving = (), False
+        for key, _l, kind, hz, q in EQ_BANDS:
+            w = float(self.gains.get(key, 0.0))
+            w = 0.0 if abs(w) < EQ_DEAD else max(-EQ_DB, min(EQ_DB, w))
+            if key not in run:
+                if w == 0.0:
+                    continue
+                p = self._plug.get(key)
+                if p is None:
+                    cls = {"lowshelf": LowShelfFilter, "peak": PeakFilter,
+                           "highshelf": HighShelfFilter}
+                    p = self._plug[key] = cls[kind](cutoff_frequency_hz=hz, gain_db=0.0, q=q)
+                    # pedalboard prepares a plugin again, and with that wipes
+                    # its state, each time a block is longer than any it has
+                    # had since it was made or reset (or of another width):
+                    # one long block of nothing first, so the short chunks of
+                    # a move and the whole blocks after them are one unbroken
+                    # stream. And no reset() ever after: a band left out has
+                    # run on at 0 dB until its state was nothing (EQ_TAIL),
+                    # so it comes back in clean as it is
+                    p.process(np.zeros((self.channels, EQ_PRIME), np.float32), self.sr,
+                              reset=False)
+            if w != 0.0 or now[key] != 0.0:
+                run[key] = int(EQ_TAIL * self.sr)
+            else:                                          # at 0 dB: the wire, its state dying away
+                run[key] = run[key] - n
+                if run[key] <= 0:
+                    del run[key]
+                    continue
+            want[key] = w
+            moving = moving or w != now[key]
+            live += (key,)
+        if not live:
+            return y
+        y = np.ascontiguousarray(y, dtype=np.float32)
+        if len(live) == 1:
+            proc = self._plug[live[0]].process
+        else:
+            chain = self._chain.get(live)
+            if chain is None:
+                chain = self._chain[live] = Pedalboard([self._plug[k] for k in live])
+            proc = chain.process
+        if not moving:
+            return proc(y, self.sr, reset=False)
+        out = np.empty_like(y)
+        for a in range(0, n, EQ_CHUNK):
+            b = min(n, a + EQ_CHUNK)
+            step = EQ_SLEW * (b - a) / self.sr
+            for key in live:
+                cur, w = now[key], want[key]
+                if cur != w:
+                    cur = w if abs(w - cur) <= step else cur + (step if w > cur else -step)
+                    self._plug[key].gain_db = cur
+                    now[key] = cur
+            out[:, a:b] = proc(np.ascontiguousarray(y[:, a:b]), self.sr, reset=False)
+        return out
+
+
 class Rack:
     """One channel's effects and volume, streamed block by block."""
 
@@ -669,6 +1116,8 @@ class Rack:
         self.moves = {}                                       # knob -> an auto fx move's amount now,
                                                               # set by the audio thread per block
         self.vol = 1.0                                        # 0..1, unity at 1
+        self._eq = Eq(self.sr)                                # the EQ, after the effects
+        self.eq = self._eq.gains                              # ...its dB per band, set from any thread
         self.beat_s = 0.5                                     # delay time base
         self._now = {k: v for k, v in self.amounts.items()    # ramp state (the decay is the
                      if k not in AT_SOURCE}                   # players': Decay)
@@ -852,6 +1301,7 @@ class Rack:
                 w = w_t
             y = y * (1.0 - w) + wet * w
             self._now[key] = target
+        y = self._eq.process(y)
         y = self._pan(y, moves)
         vol = max(0.0, min(1.0, float(self.vol))) ** 2      # a gentle taper
         if vol != self._vol_now:

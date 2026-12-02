@@ -99,6 +99,7 @@ SNAP_LA = [
     ((ATTR, "in_peak"),), ((ATTR, "out_peak"),), ((ATTR, "move_values"),),
     ((ATTR, "mc_values"),), ((ATTR, "mc_retrigs"),),
     ((ATTR, "stats"), (CALL, None)),
+    ((ATTR, "test_state"), (CALL, None)),
     ((ATTR, "show_rec_state"), (CALL, None)),
     ((ATTR, "player"), (ATTR, "playing")), ((ATTR, "player"), (ATTR, "bpm")),
     ((ATTR, "player"), (ATTR, "bars")), ((ATTR, "player"), (ATTR, "n")),

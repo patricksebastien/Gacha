@@ -699,6 +699,9 @@ VOICE_SHORT = {"kick": "kick", "snare": "snare", "hihat": "c.hat", "ohat": "o.ha
                "ride": "ride", "glitch": "stutter", "sub": "sub"}
 AUDIO_FX = ("highpass", "lowpass", "drive", "crush", "lofi", "chorus", "phaser", "pitch",
             "delay", "reverse", "reverb")
+# the decay echo's picks, in the order of gacha_fx.DECAY_ECHO_TIMES: the first is off
+ECHO_TIMES = ("off", "1/64", "1/32", "1/16", "1/8", "3/16", "1/4", "3/8", "1/2", "1 bar", "2 bars",
+              "4 bars", "8 bars")
 
 
 def page_mix():
@@ -726,8 +729,16 @@ def page_racks():
     ws = [Status((0, TOP, W, STATUS_H))]
     items = [(f"focus_{ch}", AMBER, "toggle", f"focus {ch}") for ch in CHANNELS]
     items += [(f"focus_{v}", ORANGE, "toggle", f"focus {VOICE_SHORT[v]}") for v in VOICES]
-    ws += _pads_row(18, 4, items, gap=1)
-    # the players' two knobs first, as in the Audio FX grid: how long each
+    ws += _pads_row(19, 3, items, gap=1)
+    # the decay echo of the focused rack: a pad per pick, the one picked lit
+    # (white off, teal the shares of the bar, violet the bars); all dark on
+    # the live input and the loop, which have none
+    n = len(ECHO_TIMES) - 1
+    picks = [("afx_decayecho", WHITE if i == 0 else TEAL if i < 9 else VIOLET, "radio",
+              "decay echo off" if i == 0 else f"decay echo: {name}", {"value": i / n, "band": 1.0 / n})
+             for i, name in enumerate(ECHO_TIMES)]
+    ws += _pads_row(16, 2, picks, gap=1)
+    # the players' two knobs first, as in the AudioFX grid: how long each
     # sample plays and the share of the samples cut short at random (no head
     # on either while the live input is focused: it has no samples)
     fx = [("afx_decay", GREEN, "decay: how long each sample plays, whole at the top, the "
@@ -737,12 +748,13 @@ def page_racks():
     fx += [(f"afx_{k}", BLUE if k not in ("pitch",) else VIOLET, k,
             {"bipolar": k == "pitch"}) for k in AUDIO_FX]
     fx.append(("avol", AMBER, "channel volume"))
-    ws += _faders_row(0, 17, fx, gap=1)
+    ws += _faders_row(0, 15, fx, gap=1)
     return Page("racks", "Racks", ws, "the focus pads (the five channels, the seven drum "
-                "voices), then the focused rack as fourteen faders: its decay (green) and "
-                "its decay random (magenta), without a head while the live input is "
-                "focused, its eleven effects and its volume; two fingers move two faders "
-                "at once")
+                "voices); the focused rack's decay echo, a pad per pick (off, 1/64 to 8 "
+                "bars), the one picked lit; then the rack as fourteen faders: its decay "
+                "(green) and its decay random (magenta), without a head while the live "
+                "input is focused, its eleven effects and its volume; two fingers move "
+                "two faders at once")
 
 
 def page_picture():
