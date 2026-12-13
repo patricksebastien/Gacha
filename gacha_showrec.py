@@ -31,20 +31,42 @@ hours of 24-bit stereo at 48 kHz.
 
 write_midi() and write_meta() are the GUI's side: the MIDI out's port is
 there (gacha_midi.MidiOut.tap), the sections too.
+
+Listening to one again (the Recordings tab of the lists pane): Replay
+lives in the audio engine too and plays a recording's master, or a sum of
+its buses, read from the disk as it goes. LiveAudio adds it to outputs
+1-2 after everything else, past the master's limiter and past the
+recorder's own tap, under the main volume alone: the master comes out as
+it was recorded, whatever the racks, the F keys and the pedal are at, and
+is never recorded again. listing() and glitch_marks() are the window's
+side of that tab: the folders with their meta.json, and the glitches of
+logs/glitches.log by recording.
 """
 import json
+import math
+import os
 import queue
+import re
 import threading
 import time
+from collections import deque
 from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import resample_poly
 
-BUSES = ("live", "drums", "layers", "chops", "events", "loop")   # rows 2.. of a pushed block, in pairs
+BUSES =("live", "drums", "layers", "chops", "events", "loop")   # rows 2.. of a pushed block, in pairs
 ROWS = 2 + 2 * len(BUSES)                                # the master first
 MIDI_KINDS = ("note_on", "note_off", "control_change", "program_change", "pitchwheel")
 TPB = 480                                                # MIDI ticks per beat
+MASTER = "master"                                        # a recording's parts: this one, or BUSES
+PARTS = (MASTER,) + BUSES
+
+
+def part_file(part):
+    """The file of a recording's part: master.wav, or a bus's FLAC."""
+    return "master.wav" if part == MASTER else f"{part}.flac"
 
 
 def new_folder(base):
@@ -63,6 +85,13 @@ class ShowRecorder:
     thread's blocks, written by a thread of its own."""
 
     BATCH_S = 0.25                    # the writer wakes this often
+
+    @staticmethod
+    def between(need=0.0, wait=0.0, fresh=False):
+        """LiveAudio's, set on the recorder it makes: the writer begins each
+        piece of its work between two buffers of the audio thread, whose
+        lock it shares (LiveAudio.between). Nothing to wait for here."""
+        return 0.0
 
     def __init__(self, folder, sr):
         self.folder = Path(folder)
@@ -113,6 +142,7 @@ class ShowRecorder:
                 pass
             if blocks and self.error is None:
                 try:
+                    self.between(0.0003, fresh=True)
                     self._write(np.concatenate(blocks, axis=1))
                 except Exception as e:           # disk full, the drive gone: say so, stop writing
                     self.error = str(e)
@@ -126,6 +156,7 @@ class ShowRecorder:
 
     def _write(self, data):
         for i, f in enumerate(self._files):
+            self.between(0.0003, fresh=True)   # (the file's write before lets the lock go: not a piece)
             ch = data[2 * i:2 * i + 2]
             if i:                                # a bus: over full scale is clipped, counted
                 over = int(np.count_nonzero(np.abs(ch) > 1.0))
@@ -205,3 +236,525 @@ def write_meta(path, info, **extra):
             "clipped": info.get("clipped"), "error": info.get("error")}
     meta.update(extra)
     Path(path).write_text(json.dumps(meta, indent=1))
+
+
+# ------------------------------------------------------------ listening again
+class _Source:
+    """The files of one recording that play together, open: read a chunk
+    at a time, summed, at the stream's rate. A recording made at another
+    rate than the stream's is resampled chunk by chunk, each chunk read
+    with `pad` frames of the file around it and cut on a line both rates
+    share, so the pieces join as the whole file resampled would."""
+
+    def __init__(self, folder, parts, sr, chunk, pad, between):
+        self.key = (folder, parts)
+        self.files = []
+        fsr = None
+        try:
+            for part in parts:
+                p = Path(folder) / part_file(part)
+                if not p.is_file():                  # a recording without that bus: silence
+                    continue
+                between(0.0003, fresh=True)
+                f = sf.SoundFile(str(p))
+                self.files.append(f)
+                if fsr is None:
+                    fsr = int(f.samplerate)
+                elif int(f.samplerate) != fsr:
+                    raise ValueError(f"{p.name} is at another rate than the files with it")
+            if not self.files:
+                raise FileNotFoundError("not there: " + ", ".join(part_file(p) for p in parts))
+        except Exception:
+            self.close()
+            raise
+        g = math.gcd(int(sr), fsr)
+        self.up, self.down = int(sr) // g, fsr // g
+        self.frames = max(f.frames for f in self.files)          # the files' own count
+        self.n = -(-self.frames * self.up // self.down)          # ...and at the stream's rate
+        self.step = self.down * max(1, int(chunk) // self.down)  # file frames a read
+        self.pad = 0 if self.up == self.down else self.down * -(-int(pad) // self.down)
+        self.at = 0                                              # the next file frame to read
+
+    def close(self):
+        files, self.files = self.files, []
+        for f in files:
+            try:
+                f.close()
+            except Exception:
+                pass
+
+    def seek(self, frame):
+        """Read on from `frame` (at the stream's rate), or from the line
+        the two rates share just before it; returns the frame that is."""
+        at = max(0, min(self.frames, int(frame) * self.down // self.up))
+        self.at = at - at % self.down
+        return self.at * self.up // self.down
+
+    def read(self, between):
+        """The next chunk, (2, n) float32 at the stream's rate, or None at
+        the end. `between` before each file's read (LiveAudio.between)."""
+        a = self.at
+        b = min(self.frames, a + self.step)
+        if b <= a:
+            return None
+        lo, hi = max(0, a - self.pad), min(self.frames, b + self.pad)
+        want, acc = hi - lo, None
+        for f in self.files:
+            if lo >= f.frames:                       # a shorter file: silence from its end on
+                continue
+            between(0.0003, fresh=True)              # (the read before let the lock go: not a piece)
+            if f.tell() != lo:
+                f.seek(lo)
+            d = f.read(want, dtype="float32", always_2d=True)
+            if not len(d):
+                continue
+            if d.shape[1] == 1:
+                d = np.repeat(d, 2, axis=1)
+            elif d.shape[1] > 2:
+                d = d[:, :2]
+            if acc is None and len(d) == want:
+                acc = d                              # the read's own array: ours to add into
+            else:
+                if acc is None:
+                    acc = np.zeros((want, 2), np.float32)
+                acc[:len(d)] += d
+        if acc is None:
+            acc = np.zeros((want, 2), np.float32)
+        self.at = b
+        if self.up != self.down:
+            between(0.0005)
+            y = resample_poly(acc, self.up, self.down, axis=0)
+            k = (a - lo) * self.up // self.down
+            acc = y[k:k + -(-(b - a) * self.up // self.down)]
+        return np.ascontiguousarray(acc.T, dtype=np.float32)
+
+
+class Ceiling:
+    """Full scale for a sum that may pass it (a recording's buses, which
+    were recorded before the master's limiter): the gain comes down over
+    the block a peak passes full scale in, to what holds that peak, stays
+    there `hold_s` seconds past the last such peak (a bass note's peaks
+    come back every cycle: let up between them, the gain would be too
+    high again at each) and then comes back up over `release_s`. Under
+    full scale the gain is 1 and nothing is done: one bus alone, or a
+    quiet sum, is its files' own samples. Not the master's limiter
+    (pedalboard's, which also compresses from -10 dB up, and would colour
+    every bus)."""
+
+    def __init__(self, sr, hold_s=0.1, release_s=0.3):
+        self.sr, self.hold_s, self.release_s = int(sr), float(hold_s), float(release_s)
+        self.g = 1.0                 # the gain reached
+        self._held = 0               # frames since the peak it is held for
+
+    def process(self, x):
+        """`x` (2, n) float32, in place; returns it."""
+        n = x.shape[1]
+        g0 = self.g
+        peak = float(np.abs(x).max()) if n else 0.0
+        need = 1.0 / peak if peak > 1.0 else 1.0
+        if need <= g0 < 1.0 or need < g0:            # a peak that needs this gain, or less
+            g1, self._held = need, 0
+        elif g0 >= 1.0:
+            return x                                 # under full scale: as it is
+        else:
+            self._held += n
+            if self._held <= self.hold_s * self.sr:
+                g1 = g0
+            else:
+                g1 = min(need, g0 + (1.0 - g0) * (1.0 - math.exp(-n / (self.release_s * self.sr))))
+                if g1 > 0.999:
+                    g1 = 1.0
+        if g1 != g0:
+            x *= np.linspace(g0, g1, n, dtype=np.float32)
+        else:
+            x *= np.float32(g0)
+        self.g = g1
+        return x
+
+
+class Replay:
+    """A recording listened to again: its master, or its buses summed
+    (`parts`, of PARTS), from the disk to the audio thread.
+
+    It is not a player of the mix. LiveAudio adds its block to outputs 1-2
+    after everything else (past the master's limiter, past the recorder's
+    tap), under the main volume alone, so the master is heard as it was
+    recorded whatever the racks, the F keys, the pedal and the inserts are
+    at, and playing one can never land in a recording. Buses were recorded
+    before the master's limiter and their sum can pass full scale:
+    LiveAudio holds it under with `ceiling` (`raw` says buses play), which
+    does nothing to a sum that stays under.
+
+    Nothing is loaded whole: a thread of its own (the reader) keeps AHEAD_S
+    seconds read ahead in a queue, a chunk at a time, each read begun
+    between two buffers of the audio thread, whose lock it shares
+    (`between`, LiveAudio's; the files' reads let that lock go). The audio
+    thread (block()) only takes from the queue. Every order from the
+    window (open, seek_ms, set_parts, stop) is a job with a number of its
+    own: what was read ahead for the job before is dropped, the block in
+    hand fades out and the new place fades in, a block each, so a jump
+    does not click. With the reader late (a slow disk) the block is
+    silence and `starved` counts it.
+
+    The window's orders come from one thread (the engine's reader); the
+    values it reads are state()'s. `tag` is the window's own count of its
+    orders, set as an order's last word and given back in state(): a state
+    with another tag is older than what was last asked. The files are let go once nothing has played for
+    IDLE_S seconds (a folder can be renamed or deleted in the file
+    manager) and opened again by play()."""
+
+    CHUNK = 4096                     # frames read from the files at a time
+    AHEAD_S = 0.6                    # kept read ahead of the audio thread, s
+    NAP_S = 0.04                     # the reader looks again this often while it plays
+    PAD = 64                         # frames of the file around a chunk that is resampled
+    IDLE_S = 20.0                    # not playing this long: the files are let go
+
+    @staticmethod
+    def between(need=0.0, wait=0.0, fresh=False):
+        """LiveAudio's, set on the Replay it makes (LiveAudio.between).
+        Nothing to wait for here."""
+        return 0.0
+
+    def __init__(self, sr):
+        self.sr = int(sr)
+        self.status = "stopped"      # loading / playing / paused / stopped
+        self.loaded = False          # its files are read: `n` is known
+        self.ended = False           # it played to its end
+        self.error = None
+        self.folder, self.parts = None, ()
+        self.raw = False             # buses play, not the master
+        self.ceiling = Ceiling(self.sr)   # ...their sum held under full scale (LiveAudio)
+        self.tag = 0
+        self.n = 0                   # its length, frames at self.sr
+        self.starved = 0             # blocks the reader was late for
+        self._want = False           # play as soon as it is read
+        self._gen = 0                # the jobs' count
+        self._job = None             # (number, folder, parts, first frame): what the reader reads
+        self._at = (0, 0)            # (job, the next frame to play): the audio thread's
+        self._q = deque()            # (job, first frame, (2, n) float32): read ahead, in order
+        self._pgen = 0               # the job the audio thread plays
+        self._cur = None             # ...its chunk in hand: [first frame, data, frames taken]
+        self._g = 0.0                # ...and the gain it has reached, 0 or 1
+        self._wake = threading.Event()
+        self._closed = threading.Event()
+        self._thread = None
+
+    # ---- the window's orders
+    @property
+    def pos(self):
+        """The next frame to play: where the audio thread is in the job in
+        hand, the job's first frame until it has played any of it."""
+        job, at = self._job, self._at
+        if job is None:
+            return 0
+        return at[1] if at[0] == job[0] else job[3]
+
+    def _ask(self, frame):
+        self.ended = False
+        self._gen += 1
+        self._job = (self._gen, self.folder, self.parts, max(0, int(frame)))
+        t = self._thread
+        if t is None or not t.is_alive():
+            t = self._thread = threading.Thread(target=self._run, name="gacha-replay", daemon=True)
+            t.start()
+        self._wake.set()
+
+    def open(self, folder, parts=(MASTER,), ms=0.0, play=True, tag=None):
+        """The recording in `folder`, its `parts` summed, from `ms` on."""
+        self.status, self._want = "loading", bool(play)
+        self.folder, self.parts = str(folder), tuple(parts) or (MASTER,)
+        self.raw = self.parts != (MASTER,)
+        self.error, self.loaded, self.n = None, False, 0
+        self._ask(max(0.0, float(ms)) / 1000.0 * self.sr)
+        self._told(tag)
+
+    def _told(self, tag):
+        """The last word of an order: state() is that order's from here on."""
+        if tag is not None:
+            self.tag = tag
+
+    def set_parts(self, parts, tag=None):
+        """Other parts of the same recording, from where it is."""
+        if self.folder is not None:
+            at = self.pos
+            self.parts = tuple(parts) or (MASTER,)
+            self.raw = self.parts != (MASTER,)
+            self.error = None
+            if not self.loaded:                      # the parts before could not be read
+                self.status = "loading"
+            self._ask(at)
+        self._told(tag)
+
+    def play(self, tag=None):
+        self._want = True
+        if self.loaded:                              # (else as soon as it is read, if it is being)
+            if self.ended or self.pos >= self.n:
+                self._ask(0)                         # from its start again
+            self.status = "playing"
+            self._wake.set()
+        self._told(tag)
+
+    def pause(self, tag=None):
+        self._want = False
+        if self.status == "playing":
+            self.status = "paused"
+        self._told(tag)
+
+    def stop(self, tag=None):
+        """Silent, and back at its start."""
+        self._want = False
+        if self.loaded:
+            self.status = "stopped"
+            self._ask(0)
+        self._told(tag)
+
+    def seek_ms(self, ms, tag=None):
+        if self.folder is not None:
+            frame = int(max(0.0, float(ms)) / 1000.0 * self.sr)
+            self._ask(min(frame, self.n) if self.loaded else frame)
+        self._told(tag)
+
+    def close(self):
+        """Nothing loaded, the files closed when this returns (a folder
+        about to be deleted, the stream closing): waits for the reader,
+        which ends."""
+        self.status, self.loaded, self._want = "stopped", False, False
+        self.folder, self.parts, self.n = None, (), 0
+        self._gen += 1
+        self._job = None
+        t = self._thread
+        if t is not None and t.is_alive():
+            self._closed.clear()
+            self._wake.set()
+            self._closed.wait(3.0)
+        self._thread = None
+
+    def state(self):
+        """For the window, in the engine's snapshot. None with nothing asked."""
+        if self.folder is None:
+            return None
+        return {"status": self.status, "tag": self.tag, "loaded": self.loaded,
+                "ended": self.ended, "error": self.error,
+                "pos_ms": 1000.0 * self.pos / self.sr, "dur_ms": 1000.0 * self.n / self.sr,
+                "folder": self.folder, "parts": self.parts, "starved": self.starved}
+
+    # ---- the audio thread
+    def block(self, bs):
+        """The next block, (2, bs) float32, or None with nothing to play.
+        A start, a pause, a stop and a jump are ramped over a block."""
+        want = 1.0 if self.status == "playing" else 0.0
+        g0, q, job = self._g, self._q, self._job
+        gen = job[0] if job is not None else -1
+        if want == 0.0 and g0 == 0.0:
+            while q and q[0][0] != gen:              # read ahead for a place since left
+                q.popleft()
+            return None
+        if self._pgen != gen:
+            if g0 > 0.0:
+                want = 0.0                           # what was playing fades out first, this block
+            else:
+                self._pgen, self._cur = gen, None
+        pgen = self._pgen
+        cur, got, last, out = self._cur, 0, 0, None
+        while got < bs:
+            if cur is None:
+                while q and q[0][0] < pgen:
+                    q.popleft()
+                if not q or q[0][0] != pgen:
+                    break
+                item = q.popleft()
+                cur = [item[1], item[2], 0]
+            start, data, k = cur
+            m = min(bs - got, data.shape[1] - k)
+            if out is None:
+                out = np.zeros((2, bs), np.float32)
+            out[:, got:got + m] = data[:, k:k + m]
+            got += m
+            k += m
+            last = start + k
+            if k >= data.shape[1]:
+                cur = None
+            else:
+                cur[2] = k
+        self._cur = cur
+        if got == 0:
+            self._g = 0.0
+            if want > 0.0:
+                if self.loaded and self.pos >= self.n:   # played to its end, or sent there
+                    self.status, self.ended = "stopped", True
+                elif g0 > 0.0:
+                    self.starved += 1                # the reader was late: a hole
+            return None
+        if pgen == gen:                              # (not what a jump left behind, fading)
+            self._at = (pgen, last)
+        if g0 != want:
+            out *= np.linspace(g0, want, bs, dtype=np.float32)
+        self._g = want
+        if want > 0.0 and self.loaded and last >= self.n:
+            self.status, self.ended, self._g = "stopped", True, 0.0
+        elif want > 0.0 and got < bs:                # the reader was late: silence ends the block,
+            self._g = 0.0                            # what comes next fades in
+            self.starved += 1
+        return out
+
+    # ---- the reader
+    def _run(self):
+        me = threading.current_thread()
+        ahead = int(self.AHEAD_S * self.sr)
+        mine, src, nxt, rest = None, None, 0, None   # the job in hand, its files, the next frame
+        while True:                                  # to read, since when it rests
+            job = self._job if self._thread is me else None   # (closed, another reader since)
+            read = False
+            try:
+                if job is not mine:                  # another recording, other parts, another place
+                    if src is not None and (job is None or src.key != (job[1], job[2])):
+                        self.between(0.0003, fresh=True)
+                        src.close()
+                        src = None
+                    mine, rest = job, None
+                    if job is None:
+                        if self._thread is me:
+                            self._closed.set()
+                        return
+                    if src is None:
+                        src = _Source(job[1], job[2], self.sr, self.CHUNK, self.PAD, self.between)
+                    self.between(0.0003, fresh=True)
+                    nxt = src.seek(job[3])
+                    if job is self._job:
+                        self.n, self.loaded = src.n, True
+                        if self.status == "loading":
+                            self.status = "playing" if self._want else "paused"
+                elif src is None and mine is not None and self.status == "playing" \
+                        and self.error is None:
+                    # its files were let go while it rested: opened again, where it was
+                    src = _Source(mine[1], mine[2], self.sr, self.CHUNK, self.PAD, self.between)
+                    self.between(0.0003, fresh=True)
+                    nxt = src.seek(nxt)
+                if src is not None and nxt < src.n and nxt - self.pos < ahead:
+                    self.between(0.0005, fresh=True)
+                    blk = src.read(self.between)
+                    if blk is None:
+                        nxt = src.n
+                    else:
+                        if mine is self._job:
+                            self._q.append((mine[0], nxt, blk))
+                        nxt += blk.shape[1]
+                        read = True
+            except Exception as e:                   # a file gone, or not a sound: said, and it stops
+                if src is not None:
+                    src.close()
+                    src = None
+                if mine is not None and mine is self._job:
+                    self.error = str(e) or type(e).__name__
+                    self.status, self.loaded = "stopped", False
+            if read or self._job is not mine or self._thread is not me:
+                continue
+            if self.status in ("playing", "loading"):
+                rest = None
+                self._wake.wait(self.NAP_S)
+            elif src is None:
+                self._wake.wait()                    # nothing open: until it is asked for
+            else:
+                now = time.monotonic()
+                rest = now if rest is None else rest
+                if now - rest >= self.IDLE_S:        # at rest long enough: the files let go
+                    self.between(0.0003, fresh=True)
+                    src.close()
+                    src = None
+                    continue
+                self._wake.wait(1.0)
+            self._wake.clear()
+
+
+_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2})_(\d{2})(\d{2})(\d{2})(.*)$")   # new_folder()'s names
+_GLITCH = re.compile(r"^\S+ \S+  glitch \d+  .*  recording (\S+) at (\d+):(\d\d)\s*$")
+_CAUSE = re.compile(r"  (waited|held|worked): ")
+_AROUND = re.compile(r"  around it: (.*?)  recording \S+ at \d+:\d\d\s*$")
+
+
+def listing(base, skip=()):
+    """The recordings under `base`, the newest first, a dict each: `folder`
+    (Path), `name`, `when` (the date and time of its name, with what was
+    added to it by hand), `seconds`, `bpm`, `sections` [(seconds, what)],
+    `clipped` (samples, in the buses), `error`, `parts` (those of PARTS
+    whose file is there), `size` (bytes), `whole` (it has its meta.json:
+    it was stopped, not cut short). A folder with none of the files is
+    not one; `skip`: folder names left out (the one being recorded)."""
+    out = []
+    try:
+        dirs = [e for e in os.scandir(base) if e.is_dir() and e.name not in skip]
+    except OSError:
+        return out
+    for e in dirs:
+        names, size = set(), 0
+        try:
+            for f in os.scandir(e.path):
+                if f.is_file():
+                    names.add(f.name)
+                    size += f.stat().st_size
+        except OSError:
+            continue
+        parts = tuple(p for p in PARTS if part_file(p) in names)
+        if not parts:
+            continue
+        meta = None
+        if "meta.json" in names:
+            try:
+                meta = json.loads((Path(e.path) / "meta.json").read_text())
+            except (OSError, ValueError):
+                meta = None
+        whole = isinstance(meta, dict)
+        meta = meta if whole else {}
+        m = _STAMP.match(e.name)
+        if m:
+            when = f"{m.group(1)} {m.group(2)}:{m.group(3)}{m.group(5)}"
+            key = f"{m.group(1)} {m.group(2)}:{m.group(3)}:{m.group(4)}"
+        else:
+            when = e.name
+            key = str(meta.get("started") or "")
+            if not key:
+                try:
+                    key = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(e.stat().st_mtime))
+                except OSError:
+                    key = ""
+        seconds = meta.get("seconds")
+        if not isinstance(seconds, (int, float)):    # cut short: the file's own length
+            try:
+                seconds = sf.info(str(Path(e.path) / part_file(parts[0]))).duration
+            except Exception:
+                seconds = 0.0
+        sections = [(float(s.get("t") or 0.0), str(s.get("what") or "section"))
+                    for s in meta.get("sections") or [] if isinstance(s, dict)]
+        clipped = meta.get("clipped")
+        clipped = sum(int(v or 0) for v in clipped.values()) if isinstance(clipped, dict) else 0
+        out.append({"folder": Path(e.path), "name": e.name, "when": when, "key": key,
+                    "seconds": float(seconds), "bpm": meta.get("bpm"), "sections": sections,
+                    "clipped": clipped, "error": meta.get("error"), "parts": parts,
+                    "size": size, "whole": whole})
+    out.sort(key=lambda r: (r["key"], r["name"]), reverse=True)
+    return out
+
+
+def glitch_marks(log):
+    """The glitches heard while a performance was being recorded, out of
+    the glitch log (logs/glitches.log, gacha_glitch.SessionLog): {the
+    recording's folder name: [(seconds into it, "waited" / "held" /
+    "worked" or "", what was done around it or "")]}, in the log's order.
+    The place is the log's, to the second, written when the glitch was
+    noticed: a moment after it."""
+    out = {}
+    try:
+        with open(log, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if "  recording " not in line:
+                    continue
+                m = _GLITCH.match(line)
+                if not m:
+                    continue
+                c, a = _CAUSE.search(line), _AROUND.search(line)
+                out.setdefault(m.group(1), []).append(
+                    (60.0 * int(m.group(2)) + int(m.group(3)), c.group(1) if c else "",
+                     a.group(1).strip() if a else ""))
+    except OSError:
+        pass
+    return out

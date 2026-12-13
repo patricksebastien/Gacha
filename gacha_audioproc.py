@@ -23,6 +23,9 @@ into the engine's object tree:
     la.player.fire(clip, now=True)  -> a call with an answer (SYNC below)
     la.player.playing, pl.pos_s()   -> read from the last SNAPSHOT
     la.player.queue(stems, ...)     -> the stems go through shared memory
+                                       (and are played from there: the engine
+                                       lets a segment go once nothing reads
+                                       it any more, Engine._let_go)
 
 The engine sends a snapshot of the state the GUI reads (SNAP_LA and the
 inserts) fifty times a second and with every answer, so reads cost
@@ -47,12 +50,14 @@ app (shutdown()).
 """
 import gc
 import os
+import pickle
 import queue
 import secrets
 import subprocess
 import sys
 import threading
 import time
+import weakref
 from collections import deque
 from multiprocessing import shared_memory
 from multiprocessing.connection import Client, Listener
@@ -62,6 +67,7 @@ import numpy as np
 ATTR, ITEM, CALL = "a", "i", "c"          # the steps of a path: attribute, item, call()
 SNAP_PERIOD = 0.02                        # s between snapshots
 SHM_MIN = 1 << 20                         # a dict of arrays this big goes through shared memory
+SHM_MANY = 8                              # segments still read in the engine: this many is said
 LA = ((ATTR, "la"),)                      # the engine's root paths
 INSERTS = ((ATTR, "inserts"),)
 
@@ -122,6 +128,7 @@ SNAP_LA = [
     ((ATTR, "player"), (ATTR, "loop_t0")),
     ((ATTR, "loop"), (ATTR, "state"), (CALL, None)),
     ((ATTR, "radio"), (ATTR, "state"), (CALL, None)),
+    ((ATTR, "replay"), (ATTR, "state"), (CALL, None)),
     ((ATTR, "song"), (ATTR, "loaded")), ((ATTR, "song"), (ATTR, "error")),
     ((ATTR, "song"), (ATTR, "state")), ((ATTR, "song"), (ATTR, "stems")),
     ((ATTR, "song"), (ATTR, "ended")),
@@ -141,6 +148,7 @@ SYNC = {
     LA + ((ATTR, "record_stop"),): 20.0,
     LA + ((ATTR, "show_rec_start"),): 10.0,
     LA + ((ATTR, "show_rec_stop"),): 60.0,
+    LA + ((ATTR, "replay"), (ATTR, "close")): 10.0,      # its files are closed when it answers
     INSERTS + ((ATTR, "add"),): 120.0,
     INSERTS + ((ATTR, "remove"),): 10.0,
     INSERTS + ((ATTR, "move"),): 10.0,
@@ -302,17 +310,41 @@ class AudioHost:
         threading.Thread(target=self._reader, name="gacha-host-reader", daemon=True).start()
 
     def _watch_proc(self):
-        code = self._proc.wait()
-        self._dead(f"audio engine exited (code {code})")
+        self._proc.wait()
+        how = self._how()
+        self._dead("audio engine exited" + how)  # (the reader's word stays, when the pipe told it first)
+        if how:                                  # not asked to go: said once, where it is read
+            print("gacha_audioproc: the audio engine's process ended" + how, file=sys.stderr, flush=True)
+            try:
+                if self.log is not None:
+                    self.log("its process ended" + how)
+            except Exception:                    # noqa: BLE001 - the window going too
+                pass
         try:
             self._listener.close()
         except Exception:
             pass
 
+    def _how(self):
+        """How the engine's process ended, in words: nothing for a plain
+        exit, its exit code otherwise, named when it is Windows' code for a
+        crash (a read of memory that is not there: no traceback comes with
+        that one, the process is simply gone)."""
+        try:
+            code = self._proc.wait(2.0)
+        except Exception:
+            return ""
+        if not code:
+            return ""
+        if code & 0xFFFFFFFF == 0xC0000005:
+            return " (it crashed: an access violation)"
+        return f" (code {code})"
+
     def _dead(self, msg):
         with self._lock:
             if self.error is None:
                 self.error = msg
+            msg = self.error                         # one end, said one way to everybody
             self._snap = dict(self._snap)
             self._snap[LA + ((ATTR, "running"),)] = False
             self._snap[LA + ((ATTR, "error"),)] = msg
@@ -380,6 +412,14 @@ class AudioHost:
             mo = self._midi
             if mo is not None:
                 getattr(mo, msg[1])(*msg[2])
+        elif kind == "midis":                   # what the relay had queued, in one message
+            mo = self._midi
+            if mo is not None:
+                for name, args in msg[1]:
+                    try:
+                        getattr(mo, name)(*args)
+                    except Exception as e:
+                        print(f"gacha_audioproc: host: midi {name}: {e}", file=sys.stderr)
         elif kind == "blocks":
             with self._lock:
                 self._blocks.extend(msg[1])
@@ -604,11 +644,27 @@ class _MidiRelay:
         self.mirrored = False
         self._q = deque()
         self._ev = threading.Event()
+        self._held = False                        # the audio thread is in a buffer (hold)
+        self.between = None                       # LiveAudio's, once there is one: the notes are
+                                                  # sent on between two buffers of the audio thread
         threading.Thread(target=self._run, name="gacha-midi-relay", daemon=True).start()
+
+    BATCH = 64                                # messages in one write to the pipe, at most
 
     def _push(self, name, args):
         self._q.append((name, args))
-        self._ev.set()
+        if not self._held:
+            self._ev.set()
+
+    def hold(self, on):
+        """The audio thread, around each of its buffers: what it queues in one
+        wakes this relay's thread when the buffer has gone back, not in the
+        middle of it. A thread woken there asks for the interpreter's lock at
+        once and the buffer waits for the hand-over, and the beat grid is
+        queued with every buffer: one such wait a buffer, whatever plays."""
+        self._held = on
+        if not on and self._q:
+            self._ev.set()
 
     def note(self, channel, note, velocity, due, gate=0.05):
         self._push("note", (int(channel), int(note), int(velocity), float(due), float(gate)))
@@ -636,10 +692,21 @@ class _MidiRelay:
         while True:
             self._ev.wait()
             self._ev.clear()
+            fresh = True
             while self._q:
-                name, args = self._q.popleft()
+                # what is queued goes as one message (one pickle, one write to the
+                # pipe: each write lets the lock go and wants it back), begun
+                # between two buffers of the audio thread; a section's first bar
+                # is a few dozen notes at once, and sent one by one they ran on
+                # into the next buffer (a click, 2026-12-07)
+                if self.between is not None:
+                    self.between(0.0002, fresh=fresh)
+                fresh = False
+                items = []
+                while self._q and len(items) < self.BATCH:
+                    items.append(self._q.popleft())
                 try:
-                    self._send(("midi", name, args))
+                    self._send(("midis", items))
                 except Exception:
                     return
 
@@ -668,7 +735,9 @@ class Engine:
         self.want_blocks = False
         self.mainq = queue.Queue()
         self.editor_close = threading.Event()
-        self.shms = deque()                       # the sections' segments, the last few
+        self.shms = deque()                       # the segments still mapped: (segment, weak
+                                                  # references to the arrays made in it)
+        self.shm_told = SHM_MANY                  # ...and how many of them is worth a line
         self.keep = set()                         # every Insert ever loaded (quit is a hard exit)
         self._ins_cache = {}                      # Insert -> its slow answers (params, latency)
         self._ins_lock = threading.Lock()         # one asker at a time (the answer and the snapshot)
@@ -690,8 +759,12 @@ class Engine:
             pass
 
     def reply(self, rid, ok, value):
-        self.send(("reply", rid, ok, self._encode(value), self.applied, time.monotonic(),
-                   self.snapshot(fresh=True)))
+        value, applied, t = self._encode(value), self.applied, time.monotonic()
+        snap = self.snapshot(fresh=True)          # (built in pieces, between two buffers)
+        la = self.root.la
+        if la is not None:
+            la.between(0.0003)                    # pickled and written: a piece of its own
+        self.send(("reply", rid, ok, value, applied, t, snap))
 
     def _encode(self, v):
         try:
@@ -713,45 +786,99 @@ class Engine:
             return v
         return _plain(v)
 
+    LONG = 128                                # a list longer than this is decoded in pieces
+
     def _decode(self, v):
         if isinstance(v, Ref):
             return _resolve(self.root, v.path)
         if isinstance(v, ShmArrays):
+            self._let_go()                        # the ones nothing reads any more, first
             shm = shared_memory.SharedMemory(name=v.name)
-            self.shms.append(shm)
-            while len(self.shms) > 4:             # an old section's segment: let it go once
-                old = self.shms.popleft()         # nothing looks at it any more
-                try:
-                    old.close()
-                except BufferError:
-                    self.shms.append(old)         # still viewed: next time
-                    break
             out = {}
             for key, shape, dtype, off, nbytes in v.layout:
                 out[key] = np.ndarray(shape, np.dtype(dtype), buffer=shm.buf[off:off + nbytes])
+            self.shms.append((shm, [weakref.ref(a) for a in out.values()]))
             return out
         if isinstance(v, tuple):
             return tuple(self._decode(x) for x in v)
         if isinstance(v, list):
+            if len(v) > self.LONG:                # a section's events, its onsets: a piece at a
+                la, out = self.root.la, []        # time, each begun between two buffers of the
+                for a in range(0, len(v), self.LONG):     # audio thread (a call an item, the lock
+                    if la is not None:            # kept all along)
+                        la.between(0.0003)
+                    out.extend([self._decode(x) for x in v[a:a + self.LONG]])
+                return out
             return [self._decode(x) for x in v]
         if isinstance(v, dict):
             return {k: self._decode(x) for k, x in v.items()}
         return v
 
+    def _let_go(self):
+        """The segments nothing reads any more, unmapped: on the reader's
+        thread, as the next one arrives.
+
+        A segment is read for as long as one of the arrays made in it
+        lives: a section's stems are played from where they lie (the
+        player's dict, the fragments' stack), and every view of such an
+        array keeps the array. So the arrays gone, nothing looks at the
+        memory, and not before. numpy does not hold the mapping itself: an
+        array made on a memoryview keeps the mmap object and no export of
+        it, so close() unmaps under a living array without a word (no
+        BufferError), and the next read of it ends the process: an access
+        violation, no traceback, "audio engine exited" in the window. That
+        happened (2026-12-08): the last four segments were kept, whoever
+        read the others, and a looped file comes through one too
+        (LoopPlayer.load, which copies it), so the fourth loop in a row let
+        go of the playing section's (four hand-overs of a section inside
+        one bar would have done the same)."""
+        la, closed, kept = self.root.la, False, deque()
+        for seg in self.shms:
+            shm, arrays = seg
+            if any(a() is not None for a in arrays):
+                kept.append(seg)                  # read still: what plays, what waits for its bar
+                continue
+            try:
+                shm.close()                       # (2 ms for 60 MB, the lock let go meanwhile)
+                closed = True
+            except BufferError:                   # a memoryview of it is out somewhere: next time
+                kept.append(seg)
+        self.shms = kept
+        if closed and la is not None:             # ...and on from there between two buffers of
+            la.between(0.0002, fresh=True)        # the audio thread again (LiveAudio.between)
+        if len(kept) >= self.shm_told:            # a handful is the rule; more, and something in
+            self.shm_told = 2 * len(kept)         # the engine keeps old sections (memory, not a crash)
+            mb = sum(s.size for s, _a in kept) / 1048576.0
+            self.log(f"memory: the sound of {len(kept)} hand-overs is still held in the engine "
+                     f"({mb:.0f} MB)")
+
     # ---- the snapshot
-    def snapshot(self, fresh=False):
+    SNAP_PIECE = 4                            # values read in one go
+
+    def snapshot(self, fresh=False, rested=False):
         """The state the GUI reads. An insert's parameter list and latency
         are slow to ask (plugdata enumerates its patch), so they are asked
-        once a second and after an answered call (`fresh`), not per snapshot."""
+        once a second and after an answered call (`fresh`), not per snapshot.
+
+        Read SNAP_PIECE values at a time, each lot begun between two buffers
+        of the audio thread, which shares the interpreter's lock with the
+        caller (LiveAudio.between): built in one go it took half a
+        millisecond and more of plain Python, and one that ran on into a
+        buffer made it take three times its time. `rested`: the caller comes
+        from a wait of its own (the snapshot thread), not from work."""
         d = {}
         la = self.root.la
+        gap = la.between if la is not None else None
         if la is not None:
-            for p in SNAP_LA:
+            for i, p in enumerate(SNAP_LA):
+                if not i % self.SNAP_PIECE:
+                    gap(0.0002, fresh=rested and not i)
                 try:
                     v = _resolve(la, p)
                 except Exception:
                     v = None
                 d[LA + p] = _plain(self._shape(p, v))
+            gap(0.0002)
         ch = self.root.inserts
         d[INSERTS + ((ATTR, "bypass"),)] = bool(ch.bypass)
         d[INSERTS + ((ATTR, "knobs"),)] = list(ch.knobs)
@@ -820,10 +947,17 @@ class Engine:
         while not self.stop.is_set():
             time.sleep(SNAP_PERIOD)
             try:
-                d = self.snapshot()
-                self.send(("snap", self.applied, time.monotonic(), d))
+                # built (in pieces) and sent between two buffers of the audio
+                # thread, which shares the interpreter's lock with this one
+                # (LiveAudio.between)
                 la = self.root.la
+                d = self.snapshot(rested=True)
+                t = time.monotonic()
+                if la is not None:
+                    la.between(0.0003)
+                self.send(("snap", self.applied, t, d))
                 if self.want_blocks and la is not None and la.running:
+                    la.between(0.0003)
                     blocks = la.drain()
                     if blocks:
                         self.send(("blocks", blocks))
@@ -835,14 +969,34 @@ class Engine:
 
     # ---- the commands
     def _reader(self):
+        try:                                      # this thread's word on the command it applies, for
+            from gacha_glitch import DOING as doing   # the line of a stall that falls on it (a hunting
+        except Exception:                         # tool, gacha_glitch.other_threads)
+            doing = {}
+        me = threading.get_ident()
         while not self.stop.is_set():
+            doing[me] = None
             try:
-                msg = self.conn.recv()
+                buf = self.conn.recv_bytes()
             except (EOFError, OSError):
                 self.stop.set()
                 self.mainq.put(("quit", None, None))
                 return
+            # unpickled (the lock kept for a large one: a section's events) and
+            # applied between two buffers of the audio thread (LiveAudio.between):
+            # heard from the next one either way
+            la = self.root.la
+            if la is not None:
+                la.between(min(0.001, 0.0002 + 2e-8 * len(buf)), fresh=True)
+            try:
+                msg = pickle.loads(buf)           # (what the pipe's own recv() does)
+            except Exception as e:
+                self.log(f"a command not read: {e}")
+                continue
+            del buf
             kind = msg[0]
+            if kind in ("set", "call"):
+                doing[me] = (kind, msg[2])
             try:
                 if kind == "set":
                     _k, seq, path, value = msg
@@ -883,6 +1037,7 @@ class Engine:
                 la = self.ga.LiveAudio(**kwargs)
                 la.inserts = self.root.inserts
                 la.midi_out = self.root.midi
+                self.root.midi.between = la.between
                 self.root.la = la
                 self.applied = max(self.applied, seq)
                 self.reply(rid, True, None)

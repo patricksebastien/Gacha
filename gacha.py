@@ -8,7 +8,8 @@ Controls) and the live render log in a tab of its own.
 Right side: the sample library (samples/, one subfolder per set, with
 checkboxes picking what a render may use), the video library (videos/,
 same tree, picking the backdrop clips), past renders
-(output/) and the section mixer — double-click anything to listen. New
+(output/), the performances recorded with Ctrl+R (recordings/) and the
+section mixer — double-click anything to listen. New
 renders start playing automatically when generation finishes.
 
 Usage:  python3 gacha.py
@@ -21,6 +22,7 @@ import math
 import os
 import random
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -30,19 +32,19 @@ from pathlib import Path
 import numpy as np
 import soundfile as sf
 
-from PySide6.QtCore import (QEvent, QObject, QPoint, QPointF, QSize, Qt, QRectF, QSettings,
-                            QThread, QTimer, QUrl, Signal)
+from PySide6.QtCore import (QEvent, QFile, QObject, QPoint, QPointF, QSize, Qt, QRectF, QSettings,
+                            QThread, QTimer, QUrl, Signal, qInstallMessageHandler)
 from PySide6.QtGui import (QBrush, QColor, QDesktopServices, QEventPoint, QFont, QIcon, QImage,
                            QKeySequence,
                            QPainter, QPalette, QPen, QPixmap, QPolygonF,
                            QRegularExpressionValidator, QShortcut)
-from PySide6.QtCore import QRegularExpression
+from PySide6.QtCore import QLoggingCategory, QRegularExpression
 from PySide6.QtMultimedia import QAudioOutput, QMediaDevices, QMediaPlayer
 from PySide6.QtWidgets import (
     QColorDialog, QFileDialog, QFrame,
     QAbstractSpinBox, QApplication, QCheckBox, QComboBox, QCompleter, QDoubleSpinBox,
     QFormLayout, QGridLayout,
-    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QHBoxLayout, QHeaderView, QInputDialog, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QMainWindow, QMenu, QMessageBox, QPlainTextEdit, QProgressBar, QProgressDialog, QPushButton,
     QSlider, QSpinBox,
     QStyle,
@@ -58,12 +60,15 @@ from gacha_engine import (AUDIO_EXTS, RANDOM_START_MODES, SYNTH_STYLES,
 from gacha_live import NOTE_NAMES, LiveInput, TapTempo, audio_inputs
 from gacha_link import INSTALL_HINT as LINK_INSTALL_HINT, LINK_AVAILABLE, LinkClock
 from gacha_audio import (audio_apis, audio_devices, audio_status, AUX_MAIN, AUX_SOURCES,
-                         BREAK_KINDS, IN_EQ, IN_MIX, METERS, OUT_EQ, PHRASE_BARS)
+                         BREAK_KINDS, IN_EQ, IN_MIX, METERS, OUT_EQ, PHRASE_BARS,
+                         audio_core, keep_off_audio_core)
 from gacha_audioproc import AudioProxy, audio_host      # the engine, in its own process
 from gacha_glitch import TONE_HZ as GLITCH_HZ           # the glitch test's tone
+from gacha_glitch import SessionLog                     # the glitches kept, the report at the close
 from gacha_takes import TakeStore
 from gacha_showrec import new_folder as show_rec_folder, write_meta as show_rec_meta, \
     write_midi as show_rec_midi
+import gacha_showrec                                    # the recordings listened to again
 from gacha_section import (DRUM_KINDS, DRUM_SAME, EXTRA_KINDS, Material, cut_burst, render_section, render_oneshot,
                            render_swell, KINDS, STEMS, SHUFFLE_STEMS, SHUFFLE_ROLES, KIT_PARTS)
 import gacha_engine as E
@@ -87,7 +92,9 @@ import gacha_autofx
 from gacha_fx import (ALL_CHANNELS, AT_SOURCE, AUDIO_FX, BIPOLAR, CHANNELS, DECAY_ECHO_TIMES,
                       EQ_BANDS, EQ_DB, FX_SET, FX_SETTINGS, LOOP, PICKS, VOICE_LABELS, VOICES,
                       eq_response)
+import gacha_apps
 import gacha_loop
+import gacha_power
 import gacha_radio
 from gacha_erae import (ERAE_AVAILABLE, PORT as ERAE_PORT, EraeSurface, PAGES as ERAE_PAGES,
                         DEFAULT_PAGES as ERAE_DEFAULT_PAGES, SETUP_DOC as ERAE_SETUP_DOC,
@@ -110,6 +117,7 @@ SAMPLES_DIR = BASE / "samples"
 OUT_DIR = BASE / "output"
 VIDEOS_DIR = BASE / "videos"
 RECORDINGS_DIR = BASE / "recordings"         # the performances (gacha_showrec), a folder each
+LOGS_DIR = BASE / "logs"                     # glitches.log: every glitch heard, every session
 DEFAULT_VIDEO = VIDEOS_DIR / "gacha.mp4"     # shipped with the repo, shown at start
 VIDEO_EXTS = (".mp4", ".mov", ".m4v", ".webm", ".mkv")
 
@@ -167,6 +175,7 @@ QPushButton#next { font-weight: bold; font-size: 20px; padding: 4px 14px;
 QPushButton#next:hover { background: rgb(30, 30, 30); }
 QPushButton#next:pressed { background: rgb(60, 60, 60); }
 QPushButton#small { padding: 2px 10px; font-size: 12px; }
+QPushButton#part { padding: 2px 2px; font-size: 12px; font-weight: bold; border-radius: 6px; }
 QPushButton#mix { padding: 2px 0px; font-size: 14px; font-weight: bold; border-radius: 6px; }
 QPushButton#mixpick {
     background: rgba(28, 11, 9, 117); border: 1px solid rgba(212, 48, 30, 170);
@@ -847,12 +856,21 @@ KEYMAP += [("fxset", ident, "", f"{FX_LABEL[fx]} {label}: {what}"
             + (", as a knob over the menu" if kind == "list" else ""))
            for ident, fx, label, kind, _lo, _hi, _d, _s, what in FX_SETTINGS
            if ident in ECHO_SETTINGS]
+# the interface by hand (Main.toggle_ui): hidden or shown at once, over the
+# two rules that hide it by themselves; the table's last, as every late row
+KEYMAP += [("show", "interface", "I", "the interface hidden / shown, now: in a window and in "
+                                      "fullscreen alike, until this again (hidden by it, the "
+                                      "mouse does not bring it back)")]
+# the bursts' volume (gacha_audio's burst_gain): their own, before the events
+# rack they go through; the table's last once more, so no stock binding moves
+KEYMAP += [("section", "burst_vol", "", "burst volume, 0 to 100 %: the bursts' own, before the "
+                                        "events rack they go through")]
 # rows a saved MIDI map may not know yet: one whose stock binding is a control
 # the saved map already uses comes up unbound (see _midi_setup)
 LATE_ROWS = DECAY_ROWS | {f"afx_{LOOP}_{k}" for k, *_ in AUDIO_FX} \
     | {f"avol_{LOOP}", f"focus_{LOOP}", "loop", "loop_next", "loop_prev", "loop_stretch_next",
        "loop_speed_next", "radio", "radio_next", "radio_prev", "radio_vol"} | IN_ROWS | OUT_ROWS \
-    | EQ_ROWS | set(ECHO_SETTINGS)
+    | EQ_ROWS | set(ECHO_SETTINGS) | {"interface", "burst_vol"}
 # a rack knob at rest: the effects at 0, the decay and the volume at 1
 AFX_REST = {**{k: d for k, _l, d, _t in AUDIO_FX}, "vol": 1.0}
 # the rack knobs an auto fx group never sets or clears: the volumes are the
@@ -880,7 +898,7 @@ CONTINUOUS = {"ab", "volume", "sync", "shader_mix", "shader_pick", "avol", "burs
               "frag_size", "frag_rate", "frag_motion", "frag_pitch", "frag_speed",
               "frag_repeats", "frag_shape", "frag_a", "frag_d", "frag_s", "frag_r",
               "rev_time", "rev_fb", "freeze_size", "freeze_smear", "freeze_pitch",
-              "freeze_a", "freeze_r", "radio_vol"} \
+              "freeze_a", "freeze_r", "radio_vol", "burst_vol"} \
     | {_i for _i in IN_ROWS if _i.endswith("_vol")} | OUT_ROWS | EQ_ROWS \
     | {f"lfo_{_n}_depth" for _n in range(1, LFO_SLOTS + 1)} \
     | {f"macro_{_n}" for _n in range(1, MACRO_SLOTS + 1)} \
@@ -932,7 +950,8 @@ LFO_LABEL_FIX = {"ab": "A/B", "volume": "main volume", "sync": "audio sync delay
                  "freeze_pitch": "freeze: pitch", "freeze_a": "freeze: attack",
                  "freeze_r": "freeze: release",
                  "shader_mix": "shader opacity", "shader_pick": "shader pick",
-                 "burst_len": "burst length", "rep_div": "repeat division",
+                 "burst_len": "burst length", "burst_vol": "burst volume",
+                 "rep_div": "repeat division",
                  "rep_pos": "repeat position", "speed_sync": "speed resync",
                  "brake_len": "tape stop length",
                  **{f"macro_{_n}": f"macro {_n}" for _n in range(1, MACRO_SLOTS + 1)}}
@@ -2078,11 +2097,194 @@ class StreamPlayer(QObject):
                 self.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
 
 
+class ReplayPlayer(QObject):
+    """A recording of the performance listened to again, with the face the
+    window's player bar uses. It goes through the app's audio stream but
+    round the mix (LiveAudio.replay, gacha_showrec.Replay): added past the
+    racks, the inserts and the limiter, under the main volume alone, so
+    the master is heard as it was recorded. `parts`: the master, or the
+    buses to sum (gacha_showrec.PARTS).
+
+    Every order to the engine carries a count of its own (`_tag`), which
+    the engine's state gives back: a state with another count is older
+    than what was last asked and is not read (the engine answers from a
+    snapshot some milliseconds old)."""
+
+    positionChanged = Signal(int)
+    durationChanged = Signal(int)
+    playbackStateChanged = Signal(object)
+    mediaStatusChanged = Signal(object)
+
+    def __init__(self, la_fn, parent=None):
+        super().__init__(parent)
+        self._la_fn = la_fn
+        self._la = None                           # the stream it was asked of
+        self.folder, self.parts = None, ()
+        self.error = None
+        self.starved = 0                          # blocks the engine's reader was late for
+        self._tag = 0
+        self._state = QMediaPlayer.StoppedState
+        self._loaded = False
+        self._dur = self._pos = 0
+        self._pending_play = False
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self._tick)
+
+    def _next(self):
+        self._tag += 1
+        return self._tag
+
+    def _set_state(self, st):
+        if st != self._state:
+            self._state = st
+            self.playbackStateChanged.emit(st)
+
+    def _fresh(self, la):
+        """The engine's state when it is the answer to the last order."""
+        if la is None or la is not self._la or self.folder is None:
+            return None
+        st = la.replay.state()
+        if isinstance(st, dict) and st.get("tag") == self._tag and st.get("folder") == self.folder:
+            return st
+        return None
+
+    def setRecording(self, folder, parts, ms=0):
+        self.folder, self.parts = str(folder), tuple(parts)
+        self.error, self._loaded, self._pending_play = None, False, False
+        self._dur, self._pos, self.starved = 0, int(ms), 0
+        la = self._la = self._la_fn()
+        if la is not None:
+            la.replay.open(self.folder, self.parts, float(ms), False, self._next())
+            self.mediaStatusChanged.emit(QMediaPlayer.LoadingMedia)
+            self._timer.start(50)
+
+    def setParts(self, parts):
+        """Other parts of the same recording, from where it is."""
+        self.parts = tuple(parts)
+        la = self._la_fn()
+        if la is not None and la is self._la and self.folder is not None:
+            self.error = None
+            la.replay.set_parts(self.parts, self._next())
+
+    def close(self):
+        """Nothing loaded, and the engine's hold on the files let go when
+        this returns (a folder about to be deleted)."""
+        self._timer.stop()
+        had, self.folder, self.parts = self.folder, None, ()
+        self._loaded = self._pending_play = False
+        self._set_state(QMediaPlayer.StoppedState)
+        la = self._la_fn()
+        if had is not None and la is not None and la is self._la:
+            la.replay.close()
+
+    def source(self):
+        return QUrl.fromLocalFile(self.folder) if self.folder else QUrl()
+
+    def play(self):
+        la = self._la_fn()
+        if la is None or self.folder is None:
+            return
+        if la is not self._la:                    # another stream since: asked of it, where it was
+            self._la, self._loaded = la, False
+            la.replay.open(self.folder, self.parts, float(self._pos), True, self._next())
+            self._pending_play = True
+            self._timer.start(50)
+            return
+        la.replay.play(self._next())
+        if self._loaded:
+            self._set_state(QMediaPlayer.PlayingState)
+        else:
+            self._pending_play = True             # said when the sound starts (_tick)
+
+    def pause(self):
+        la = self._la_fn()
+        if la is not None and la is self._la and self.folder is not None:
+            self.position()                       # where it was, kept
+            la.replay.pause(self._next())
+        self._pending_play = False
+        self._set_state(QMediaPlayer.PausedState)
+
+    def stop(self):
+        la = self._la_fn()
+        if la is not None and la is self._la and self.folder is not None:
+            la.replay.stop(self._next())
+        self._pending_play = False
+        self._pos = 0
+        self._set_state(QMediaPlayer.StoppedState)
+        if self.folder is not None:
+            self.positionChanged.emit(0)
+
+    def setPosition(self, ms):
+        la = self._la_fn()
+        if la is not None and la is self._la and self.folder is not None:
+            la.replay.seek_ms(float(ms), self._next())
+        self._pos = int(ms)
+        self.positionChanged.emit(int(ms))
+
+    def position(self):
+        """Where the listener is; what was last asked for until the engine
+        answers it."""
+        la = self._la_fn()
+        st = self._fresh(la)
+        if st is not None:
+            ms = st["pos_ms"]
+            if st["status"] == "playing":         # written, minus what is not yet heard
+                ms = max(0.0, ms - la.out_latency_ms)
+            self._pos = int(ms)
+        return self._pos
+
+    def duration(self):
+        return self._dur
+
+    def playbackState(self):
+        return self._state
+
+    def _tick(self):
+        if self.folder is None:
+            return
+        la = self._la_fn()
+        if la is None or la is not self._la:      # the stream closed, or another one: the
+            self._loaded = self._pending_play = False   # engine's player went with it
+            self._set_state(QMediaPlayer.StoppedState)
+            return
+        st = self._fresh(la)
+        if st is None:
+            return
+        if st["error"]:
+            if st["error"] != self.error:
+                self.error, self._pending_play = st["error"], False
+                self.mediaStatusChanged.emit(QMediaPlayer.InvalidMedia)
+                self._set_state(QMediaPlayer.StoppedState)
+            return
+        self.starved = int(st["starved"] or 0)
+        if st["loaded"]:
+            dur, first = int(st["dur_ms"]), not self._loaded
+            if first or dur != self._dur:
+                self._loaded, self._dur = True, dur
+                self.durationChanged.emit(dur)
+                if first:
+                    self.mediaStatusChanged.emit(QMediaPlayer.LoadedMedia)
+        if self._pending_play and st["status"] == "playing":
+            self._pending_play = False
+            self._set_state(QMediaPlayer.PlayingState)       # the sound has started
+        if self._state == QMediaPlayer.PlayingState:
+            self.positionChanged.emit(self.position())
+            if st["ended"]:
+                self._set_state(QMediaPlayer.StoppedState)
+                self.mediaStatusChanged.emit(QMediaPlayer.EndOfMedia)
+
+
 class AppPlayer(QObject):
     """The window's one player: Qt's media player when the app has no audio
     stream open, the stream (racks, stems, F1-F4) when it has. The backend
     is chosen when a source is set; the signals of whichever is active are
-    relayed under one name."""
+    relayed under one name.
+
+    A recording of the performance (setRecording) is another matter than a
+    song: with the stream open it plays round the mix (ReplayPlayer), its
+    master or a sum of its buses; without one, Qt plays one file of it.
+    `recording` is its (folder, parts) while it is what the player holds,
+    None for a song."""
 
     positionChanged = Signal(int)
     durationChanged = Signal(int)
@@ -2094,12 +2296,16 @@ class AppPlayer(QObject):
         self._la_fn = la_fn
         self.qt = QMediaPlayer()
         self.stream = StreamPlayer(la_fn, self)
+        self.replay = ReplayPlayer(la_fn, self)
         self.active = self.qt
-        for backend in (self.qt, self.stream):
+        self.recording = None
+        self._qt_seek = None                      # Qt: where to start once the file is loaded
+        for backend in (self.qt, self.stream, self.replay):
             backend.positionChanged.connect(lambda v, b=backend: self._relay(b, self.positionChanged, v))
             backend.durationChanged.connect(lambda v, b=backend: self._relay(b, self.durationChanged, v))
             backend.playbackStateChanged.connect(lambda v, b=backend: self._relay(b, self.playbackStateChanged, v))
             backend.mediaStatusChanged.connect(lambda v, b=backend: self._relay(b, self.mediaStatusChanged, v))
+        self.qt.mediaStatusChanged.connect(self._qt_status)
 
     def _relay(self, backend, sig, value):
         if backend is self.active:
@@ -2109,16 +2315,81 @@ class AppPlayer(QObject):
     def streaming(self):
         return self.active is self.stream
 
+    @property
+    def replaying(self):
+        """A recording of the performance is what the player holds."""
+        return self.recording is not None
+
+    @property
+    def on_stream(self):
+        """What it holds plays through the app's audio stream."""
+        return self.active is not self.qt
+
     def setAudioOutput(self, out):
         self.qt.setAudioOutput(out)
 
-    def setSource(self, url):
-        want = self.stream if self._la_fn() is not None else self.qt
+    def _switch(self, want):
         if want is not self.active:
             self.active.stop()
             self.active = want
             self.playbackStateChanged.emit(QMediaPlayer.StoppedState)
+
+    def setSource(self, url):
+        if self.recording is not None:            # a song takes the player: the recording let go
+            self.recording = None
+            self.replay.close()
+        self._qt_seek = None
+        self._switch(self.stream if self._la_fn() is not None else self.qt)
         self.active.setSource(url)
+
+    @staticmethod
+    def _qt_file(folder, parts):
+        """Qt plays one file: the master, or the first of the buses."""
+        return str(Path(folder) / gacha_showrec.part_file(parts[0] if parts else gacha_showrec.MASTER))
+
+    def setRecording(self, folder, parts, ms=0):
+        """A recording's folder and the parts of it to hear, from `ms`."""
+        self.recording = (str(folder), tuple(parts))
+        self._qt_seek = None
+        if self._la_fn() is not None:
+            self._switch(self.replay)
+            self.replay.setRecording(folder, parts, ms)
+        else:
+            self.replay.close()
+            self._switch(self.qt)
+            self._qt_seek = int(ms) or None
+            self.qt.setSource(QUrl.fromLocalFile(self._qt_file(folder, parts)))
+
+    def setParts(self, parts):
+        """Other parts of the recording it holds, from where it is."""
+        if self.recording is None:
+            return
+        folder = self.recording[0]
+        self.recording = (folder, tuple(parts))
+        if self.active is self.replay:
+            self.replay.setParts(parts)
+        elif self._qt_file(folder, parts) != self.qt.source().toLocalFile():
+            playing = self.qt.playbackState() == QMediaPlayer.PlayingState
+            self.setRecording(folder, parts, self.qt.position())
+            if playing:
+                self.qt.play()
+
+    def closeRecording(self):
+        """The recording it holds let go, its files free when this returns."""
+        if self.recording is None:
+            return
+        self.recording = None
+        self._qt_seek = None
+        self.active.stop()
+        self.replay.close()
+        if self.active is self.qt:
+            self.qt.setSource(QUrl())
+
+    def _qt_status(self, status):
+        if self._qt_seek is not None and status in (QMediaPlayer.LoadedMedia,
+                                                    QMediaPlayer.BufferedMedia):
+            ms, self._qt_seek = self._qt_seek, None
+            self.qt.setPosition(ms)
 
     def source(self):
         return self.active.source()
@@ -3198,9 +3469,12 @@ class Main(QMainWindow):
     vst_params_changed = Signal()               # from the inserts' watch thread
     vst_editor_closed = Signal(str)             # from the engine: a plugin's window closed
     engine_log = Signal(str)                    # the engine process's log lines
+    apps_said = Signal(str)                     # from the apps' thread: what was started
+    recs_listed = Signal(object)                # from the recordings' thread: the folder, read
 
     def __init__(self):
         super().__init__()
+        measure_menu_arrow()                    # before the first button with a menu is made
         self.setWindowTitle("Gacha")
         self.resize(1050, 640)
         self.worker = None
@@ -3232,6 +3506,9 @@ class Main(QMainWindow):
         self._travel = 0            # mouse distance since the interface hid
         self._last_mouse = None
         self._cursor_hidden = False
+        self._ui_key = None                         # the interface key's word (toggle_ui): None,
+                                                    # the rules decide; True, shown in fullscreen;
+                                                    # False, hidden in a window whatever the mouse does
         self._fullscreen = False                    # see toggle_fullscreen
         self._was_maximized = False                 # ...and what to go back to
         self.picture_win = None                     # the picture's own window while it has one
@@ -3254,9 +3531,9 @@ class Main(QMainWindow):
         self._slit = (0, False)     # the slit-scan's ramp this section, reversed
         self._mono = (0, 0.5)
         self._pix_seed = 0.0
-        self.hide_timer = QTimer(self)
+        self.hide_timer = QTimer(self)              # the mouse's stillness, counted (_arm_hide)
         self.hide_timer.setSingleShot(True)
-        self.hide_timer.timeout.connect(self._hide_ui)
+        self.hide_timer.timeout.connect(self._idle_hide)
         # live mode: an audio input and a tap-tempo clock stand in for the
         # song's loudness envelope and section map
         self.live = LiveInput(self)
@@ -3277,10 +3554,12 @@ class Main(QMainWindow):
         self._live_timer = QTimer(self)             # level meter refresh
         self._live_timer.timeout.connect(self._update_live_meter)
         self.through = None                         # AudioProxy: the audio stream, when open
+        self.glitch_log = SessionLog(LOGS_DIR)      # the glitches heard, for the file and the close
         host = audio_host()                         # the engine process (gacha_audioproc), from now
         host.log = self.engine_log.emit
         host.on_event("editor_closed", self.vst_editor_closed.emit)
         self.engine_log.connect(lambda t: self.log.appendPlainText(f"engine: {t}"))
+        self.apps_said.connect(lambda t: self.log.appendPlainText(t))
         self.vst_editor_closed.connect(self._vst_after_editor)
         # moments of the show, in RAM; each one also lands in videos/ as a set
         # folder named after tonight, so tomorrow the takes are backdrops
@@ -3334,6 +3613,7 @@ class Main(QMainWindow):
         self._perf_want = False                     # play the next result as soon as it lands
         self._shuffle_queue = []                    # parts asked for a shuffle, in turn
         self._shuffle_landing = []                  # parts handed to the player, not yet on the bar
+        self._did_by = ""                           # " (auto song)" while the conductor presses (_did)
         self._auto_fx_pending = None                # (style, seed) for the racks as a section lands
         self._auto_song = None                      # auto song's plan for the section playing, see _auto_song_plan
         self._auto_song_moves = []                  # its decay rides in the engine, with auto fx's moves
@@ -3438,11 +3718,12 @@ class Main(QMainWindow):
             tabs.addTab(w, title)
         tabs.addTab(self._build_radio(), "Radio")
         tabs.addTab(self.outputs_list, "Outputs")
+        tabs.addTab(self._build_recordings(), "Recordings")
         tabs.addTab(self._scrolling(self._build_mixer()), "Arrange")
         # the lists pane is 40 % of the interface: pages scroll rather
         # than force the pane wide
         for i in range(tabs.count()):
-            if tabs.tabText(i) in ("Samples", "Videos", "Radio"):
+            if tabs.tabText(i) in ("Samples", "Videos", "Radio", "Recordings"):
                 tabs.widget(i).setMinimumWidth(1)
         self.lists_tabs = tabs
         tabs.currentChanged.connect(self._lists_tab_changed)   # the Radio tab asks the
@@ -3554,6 +3835,7 @@ class Main(QMainWindow):
                                self.shader.currentText() == "off"))
         self.actions = {
             "fullscreen": self.toggle_fullscreen,
+            "interface": self.toggle_ui,
             "video_only": self.video_plain.toggle,
             "next_fx": self.next_video_fx,
             "shader": self.toggle_shader,
@@ -3671,6 +3953,7 @@ class Main(QMainWindow):
             self.actions[f"in{k}_vol"] = self._frac_setter(row["vol"])
         for name, row in zip(OUT_NAMES, self.aux_rows):    # outputs 3 and 4: their volumes
             self.actions[f"out{name}_vol"] = self._frac_setter(row["vol"])
+        self.actions["burst_vol"] = self._frac_setter(self.burst_vol)   # the bursts' own
         for k, cb in self.vfx_on.items():
             self.actions[f"vfx_{k}"] = cb.toggle
         for name, cb in self.shader_on.items():
@@ -3714,7 +3997,8 @@ class Main(QMainWindow):
         # knobs, are read by _lfo_get on their own terms)
         self.knob_widgets = {"volume": self.vol, "sync": self.through_sync,
                              "shader_mix": self.shader_mix, "ab": self.perf_ab,
-                             "rep_pos": self.rep_pos, "radio_vol": self.radio_vol}
+                             "rep_pos": self.rep_pos, "radio_vol": self.radio_vol,
+                             "burst_vol": self.burst_vol}
         self.knob_widgets.update({f"in{k}_vol": row["vol"] for k, row in enumerate(self.in_rows, 1)})
         self.knob_widgets.update({f"out{name}_vol": row["vol"]
                                   for name, row in zip(OUT_NAMES, self.aux_rows)})
@@ -3857,7 +4141,12 @@ class Main(QMainWindow):
         self._live_timer.timeout.connect(self._live_save)
         self._live_timer.start()
         QTimer.singleShot(600, self._vst_restore)      # slow plugin loads, after the window shows
+        self._unpark_start()                           # no core parking, before the stream opens
+        self._cap_start()                              # ...and the clock cap, when it is ticked
+        self._own_core_start()                         # ...and the window off the audio thread's core
+        self._arm_hide()                               # the mouse's stillness, counted from now
         QTimer.singleShot(0, self._reopen_stream)
+        QTimer.singleShot(0, self._apps_start)         # the programs ticked in the Settings tab
 
     # ---------- stats HUD ----------
     def _toggle_stats(self, on):
@@ -3917,7 +4206,9 @@ class Main(QMainWindow):
                          f"sync {st['delay_ms']:.0f} ms  late {st['late']}  "
                          + (f"over {st['over']}  busiest {100 * st['use']:.0f} %  " if st.get("host") else "")
                          + f"gap {st['gap_ms']:.1f} ms  xruns {st['dropped']}/{st['underruns']}"
-                         + (f"  glitches heard {st['loop']['glitches']}"
+                         + ("  glitches not reported"
+                            if not (st.get("loop") or {}).get("on", True) else
+                            f"  glitches heard {st['loop']['glitches']}"
                             if (st.get("loop") or {}).get("pair") else ""))
             song = la.song
             if song.loaded and song.state in ("playing", "paused"):
@@ -6010,7 +6301,8 @@ All three sit next to the program.</li>
         its level meter, its switches, its level in dB. Nothing here is a
         new volume: each fader is the hand of a control that lives where it
         always did (the Settings tab's input and output rows, the Radio
-        tab, the AudioFX grid's volume row, the Vol slider), the two
+        tab, the AudioFX grid's volume row, the Perform tab's Burst row,
+        the Vol slider), the two
         following each other, so the MIDI rows, the LFOs, the scenes and
         the macros move the faders and a fader is saved as its control is.
         The switches are the Perform tab's M and S and the inputs' on.
@@ -6093,6 +6385,24 @@ All three sit next to the program.</li>
                 self._mix_mirror(s.add_switch("S", f"solo the {ch}: the Perform tab's S; lit "
                                                    "while soloed"), self.perf_stem_solos[ch])
             chans.append(s)
+        # the bursts: no rack of their own, a volume before the events rack
+        # (the Perform tab's slider); the button under the fader fires one,
+        # to set the level by ear from here
+        s = strip("burst", "burst", self.burst_vol, "burst_vol",
+                  "The bursts (B): their own volume, the slider of the Perform tab's Burst "
+                  "row, before the events rack they go through (its effects, its EQ, its "
+                  "fader and F4 still apply). The meter is a burst at this volume, as it "
+                  "goes into that rack.")
+        b = QPushButton("B")
+        b.setObjectName("mix")
+        b.setFocusPolicy(Qt.NoFocus)
+        b.setFixedHeight(MixStrip.SWITCH_H)
+        b.setMinimumWidth(1)
+        b.setToolTip("Fire a burst (the B key, the Perform tab's button): a slice of the "
+                     "material from a random spot, to set this level by ear")
+        b.clicked.connect(lambda _=False: self.perform_burst())
+        s.put(b)
+        chans.append(s)
         # the outputs: 3 and 4 (the Settings tab's rows), then the main pair
         outs = []
         for name, r in zip(OUT_NAMES, self.aux_rows):
@@ -6127,7 +6437,8 @@ All three sit next to the program.</li>
         hint.setWordWrap(True)
         hint.setToolTip(
             "Every volume there is, as a fader. Each one is the control it always was (the "
-            "AudioFX grid, the Settings and Radio tabs, Vol), so whatever moves that (MIDI, "
+            "AudioFX grid, the Settings and Radio tabs, the Perform tab's Burst row, Vol), "
+            "so whatever moves that (MIDI, "
             "an LFO, a scene) moves it here too. Unity is the top; the number is dB under "
             "it. The meters are peaks: inputs as they come in, channels as they go into the "
             "mix, outputs as the interface gets them; they are measured only while this tab "
@@ -6139,7 +6450,8 @@ All three sit next to the program.</li>
         top.addWidget(MixScale(ins[0].fader))
         top.addLayout(group("inputs", ins, "The interface's input pairs and the radio"))
         top.addLayout(group("channels", chans, "The racks' channels: the tape's bus, the "
-                                               "four stems and the loop"))
+                                               "four stems and the loop; then the bursts, "
+                                               "on their way into the events"))
         top.addLayout(group("outputs", outs, "Outputs 3 and 4, and the main pair"))
         top.addStretch(1)
         low = QHBoxLayout()
@@ -6168,7 +6480,8 @@ All three sit next to the program.</li>
 
     def _mix_eq_panel(self):
         """The EQ, in the Mixer tab: over the fader of everything that has
-        one (EQ_CHANNELS: every strip; the inputs, the racks, the outputs) three
+        one (EQ_CHANNELS: every strip but the burst's, which goes through the
+        events rack and its EQ; the inputs, the racks, the outputs) three
         small bars (MixEqBadge) say what its EQ does, and a press on them
         opens it here, in one panel beside the drum voices: a fader for a
         finger per band (EqFader: low, mid, high, flat half way up), the
@@ -6802,7 +7115,7 @@ All three sit next to the program.</li>
         """Which path the sound is on: the racks only touch what goes through
         the app's audio stream."""
         la = getattr(self, "through", None)
-        playing = self.player.playbackState() == QMediaPlayer.PlayingState
+        playing = self._song_playing()
         if la is not None and la.running:
             if playing and not self.player.streaming:
                 text = ("racks ON for the live input and the section engine; the song now "
@@ -7058,7 +7371,7 @@ All three sit next to the program.</li>
             "their racks and their mutes, to mix again in a DAW, sample-aligned with "
             "the master; midi.mid, what left the MIDI out (notes, CCs), with a marker "
             "per section; meta.json. Needs the audio stream open. Key Ctrl+R, and a "
-            "MIDI button.")
+            "MIDI button. The Recordings tab of the lists lists them, to listen again.")
         self.show_rec_btn.clicked.connect(self.toggle_show_record)
         form.addRow("Takes", self._row([("", self.rec_btn), ("", drop_btn),
                                         ("pre-roll", self.take_pre),
@@ -7597,8 +7910,9 @@ All three sit next to the program.</li>
         burst_btn = QPushButton("burst (B)")
         burst_btn.setToolTip(
             "A slice of the material from a random spot, right now, at the "
-            "tape's own level and heard whatever the A/B pedal says; its frame "
-            "takes the whole picture while it sounds (from a take with video).")
+            "tape's own level under the volume beside it, and heard whatever the "
+            "A/B pedal says; its frame takes the whole picture while it sounds "
+            "(from a take with video).")
         burst_btn.clicked.connect(self.perform_burst)
         self.burst_len = QDoubleSpinBox(minimum=10.0, maximum=1000.0, singleStep=10.0,
                                         decimals=0, suffix=" ms")
@@ -7607,7 +7921,24 @@ All three sit next to the program.</li>
                                   "a MIDI knob sweeps it on a log scale (Controls tab).")
         self.burst_len.valueChanged.connect(
             lambda v: self.settings.setValue("perform/burst_ms", float(v)))
-        form.addRow("Burst", self._row([("", burst_btn), ("length", self.burst_len)]))
+        # the bursts' own volume (gacha_audio's burst_gain): the Mixer tab's
+        # burst strip is this slider's hand
+        self.burst_vol = QSlider(Qt.Horizontal)
+        self.burst_vol.setRange(0, 100)
+        self.burst_vol.setValue(int(self.settings.value("perform/burst_vol", 100)))
+        self.burst_vol.setMinimumWidth(60)
+        self.burst_vol.setMaximumWidth(110)
+        self.burst_vol.setToolTip(
+            "Volume of the bursts, 0 to 100 %: their own, before the events rack they go "
+            "through (its effects, its EQ, its volume and F4 still apply). Unity at the "
+            "top, where a burst is as loud as the tape it was cut from, the racks' taper "
+            "below it; a burst sounding follows it. Also a fader of the Mixer tab, a MIDI "
+            "row (Controls tab), a fader of the Erae's Mix page, an LFO and macro "
+            "destination, kept by the scenes. Remembered.")
+        self.burst_vol.valueChanged.connect(self._burst_vol_changed)
+        form.addRow("Burst", self._row([("", burst_btn), ("length", self.burst_len),
+                                        ("volume", self.burst_vol)]))
+        self.burst_len.setButtonSymbols(QAbstractSpinBox.UpDownArrows)   # (its arrows, as ever)
         # the drum voices, a mixer's way: the name, M (lit while muted), S
         # (lit while soloed), landing on the quantize grid. perf_voices holds
         # the M buttons: checked = muted; the voice_* actions, the scenes and
@@ -7808,22 +8139,33 @@ All three sit next to the program.</li>
         form.addRow("", self._row([("", self.live_auto), ("", self.live_status)]))
         self._refresh_live_devices()
 
-        self.auto_hide = QCheckBox("hide the interface when a song starts, "
-                                   "and again after")
+        self.auto_hide = QCheckBox("hide the interface when the mouse stays still for")
         self.auto_hide.setChecked(True)
-        self.auto_hide.setToolTip("The picture takes the whole window when a song "
-                                  "starts; moving the mouse brings the interface back, "
-                                  "and it goes again after the seconds next to it, for "
-                                  "as long as the song plays.")
+        self.auto_hide.setToolTip("In a window (not fullscreen): the interface and the "
+                                  "pointer go, and the picture takes the whole window, once "
+                                  "the mouse has not moved for the seconds next to this, "
+                                  "whatever plays or does not; moving the mouse brings them "
+                                  "back (a click, the wheel or a finger on the screen too). "
+                                  "The keys do not: they play the show under a hidden "
+                                  "interface, though typing into a text field keeps it. "
+                                  "Unticked, the interface stays. In fullscreen (F11) there "
+                                  "is no interface at all, tick or no tick: nothing brings "
+                                  "it back by itself until fullscreen is left (Esc, or F11 "
+                                  "again). By hand, the I key hides or shows the interface "
+                                  "at once, in a window and in fullscreen alike, and it "
+                                  "stays as the key left it until the key again: shown in "
+                                  "fullscreen, hidden in a window whatever the mouse does. "
+                                  "With the picture in a window of its own the interface "
+                                  "never hides.")
         self.auto_hide.toggled.connect(self._arm_hide)
-        self.hide_after = QDoubleSpinBox(minimum=0.5, maximum=10.0,
-                                         singleStep=0.5, decimals=1,
+        self.hide_after = QDoubleSpinBox(minimum=1.0, maximum=600.0,
+                                         singleStep=1.0, decimals=0,
                                          suffix=" s")
-        self.hide_after.setValue(1.5)
-        self.hide_after.setToolTip("The interface hides the moment playback "
-                                   "starts. Move the mouse, click or press a "
-                                   "key to bring it back; it hides again after "
-                                   "this much idle time")
+        self.hide_after.setValue(60.0)
+        self.hide_after.setToolTip("How long the mouse must stay still before the "
+                                   "interface hides (60 s as shipped). A change counts "
+                                   "from now.")
+        self.hide_after.valueChanged.connect(self._arm_hide)
         form.addRow("", self._pair(self.auto_hide, self.hide_after))
         self.video_window = QCheckBox("picture in a window of its own, the interface stays here")
         self.video_window.setToolTip(
@@ -8384,8 +8726,8 @@ All three sit next to the program.</li>
                 cb.setChecked(sc.ticks.get(g, True))
                 cb.setToolTip({
                     "audio": "the racks, their volumes and their EQ, the main volume, the sync "
-                             "delay, the A/B pedal, the burst length, the VST knobs and the "
-                             "inserts bypass",
+                             "delay, the A/B pedal, the burst length and volume, the VST knobs "
+                             "and the inserts bypass",
                     "voices": "the drum voices in or out, the solos, the stems, the quantize "
                               "grid",
                     "lfo": "the sixteen LFO rows, on states included",
@@ -8491,7 +8833,7 @@ All three sit next to the program.</li>
             return ([f"afx_{ch}_{k}" for ch in ALL_CHANNELS for k, *_ in AUDIO_FX]
                     + [f"avol_{ch}" for ch in ALL_CHANNELS]
                     + [f"eq_{ch}_{k}" for ch in ALL_CHANNELS for k, *_ in EQ_BANDS]
-                    + ["volume", "sync", "ab", "burst_len"]
+                    + ["volume", "sync", "ab", "burst_len", "burst_vol"]
                     + list(self.frag_combos) + ["frag_motion", "frag_pitch", "frag_speed",
                                                 "frag_repeats", "frag_shape", "frag_a",
                                                 "frag_d", "frag_s", "frag_r",
@@ -9034,7 +9376,7 @@ All three sit next to the program.</li>
         if self.backdrop.set_video(path, random_start=self.video_jump.isChecked()) is None:
             return
         self._live_switch_t = time.monotonic()
-        if self.player.playbackState() == QMediaPlayer.PlayingState:
+        if self._song_playing():
             self._last_switch_ms = self._playhead_ms()
         self.log.appendPlainText(f"video: {Path(path).name}")
 
@@ -9160,6 +9502,7 @@ All three sit next to the program.</li>
         the window is kept a pixel taller than the screen while fullscreen
         (see _fullscreen_size), and Qt then no longer reports the state."""
         w = self.picture_win or self    # the picture's own window when it has one
+        self._ui_key = None             # in or out: the interface is the rules' again
         if self._fullscreen:
             self._fullscreen = False
             self._fullscreen_size(w, 0)  # exact again, and once Qt has seen
@@ -9178,7 +9521,9 @@ All three sit next to the program.</li>
             w.showFullScreen()
             self._fullscreen_size(w, 1)
             if w is self:
-                self._hide_ui(force=True)   # straight to the picture
+                self.hide_timer.stop()
+                self._hide_ui(force=True)   # the picture alone, and nothing brings the
+                                            # interface back before fullscreen is left
             else:
                 w.setCursor(Qt.BlankCursor)  # no pointer over the projector
 
@@ -9279,7 +9624,10 @@ All three sit next to the program.</li>
             "without ASIO; other apps lose the device while the stream is open. "
             "Falls back to shared mode (Windows converts) when a device refuses. "
             "No effect on Linux or macOS.")
-        self.through_excl.setVisible(sys.platform == "win32")
+        # only ever hidden here: shown before its row holds it, the box is a
+        # window of its own for a moment (it flashed on the desktop at launch)
+        if sys.platform != "win32":
+            self.through_excl.hide()
         self.through_excl.toggled.connect(self._io_changed)
         self.through_api = QComboBox()
         self.through_api.setToolTip(
@@ -9289,7 +9637,8 @@ All three sit next to the program.</li>
             "lowest latency there is; input and output must then be the same "
             "device. WASAPI is Windows' own path. The device lists follow "
             "this choice.")
-        self.through_api.setVisible(sys.platform == "win32")
+        if sys.platform != "win32":
+            self.through_api.hide()             # as above, never shown before its row
         self.through_api.currentIndexChanged.connect(self._api_changed)
         self.through_sync = QSpinBox(minimum=0, maximum=2000, singleStep=5,
                                      suffix=" ms")
@@ -9521,6 +9870,10 @@ All three sit next to the program.</li>
         self.rt_btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
         self.rt_lbl = QLabel("")
         self.rt_lbl.setProperty("role", "sub")
+        # what is left of the row and no more: a long message is cut at the
+        # row's end (the whole of it in the tooltip, _rt_say) and never
+        # pushes the ticks before it narrower
+        self.rt_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         # the glitch test (gacha_glitch): a tone in the mix's place, the
         # stalls counted, the inputs listened to for it; and the driver's
         # margin measured, after which a late is a click
@@ -9566,16 +9919,38 @@ All three sit next to the program.</li>
             "driver against the copy that comes back, sample for sample. A block that "
             "differs is a break in the sound as it left the machine, a buffer dropped, "
             "played twice or late: counted in the status line above (loopback 7-8: "
-            "clean, or its glitches), written to the log with its time, and with this "
+            "clean, or its glitches), written to the log with its time and to the file "
+            "logs/glitches.log, counted in the report Gacha prints on its console when it "
+            "closes (the last line: glitches during the performance), and with this "
             "ticked the interface turns red for three seconds (not while it is hidden "
             "over the picture). The stalls made by measure margin turn it red too, "
             "which shows it working, and are not counted. It needs the live input on "
             "and Gacha alone on the interface's outputs 1-2: another program playing "
             "there, or Windows' own sounds, is seen as other sound and not counted "
             "while it lasts, though one shorter than a second would pass for a glitch. "
-            "Silence is not judged. Remembered.")
+            "Silence is not judged. The watch itself is the tick before this one: "
+            "with it off there is nothing to turn red, and this is greyed. Remembered.")
         self.gt_red.toggled.connect(lambda on: self.settings.setValue("audio/glitch_red", on))
-        self._lw_seen = (0, 0)                   # the glitches and the made stalls already shown
+        self.gt_watch = QCheckBox("report glitches")
+        self.gt_watch.setChecked(self.settings.value("audio/glitch_watch", True, type=bool))
+        self.gt_watch.setToolTip(
+            "The watch itself, run or not. Ticked (as shipped): on an interface with a "
+            "loopback pair the engine holds every block that comes back against what it "
+            "sent, and a break is counted, logged, kept in logs/glitches.log and in the "
+            "report Gacha prints when it closes (red on a glitch, next to this, is only "
+            "the red). What it costs the audio thread, timed: 3.5 millionths of a second a "
+            "block, 0.13 % of a 128-frame block at 48 kHz, and it adds nothing to a "
+            "callback that arrives late, which is what a stall is. Unticked: the engine "
+            "compares nothing, keeps nothing and counts nothing, the status line says "
+            "glitches not reported, nothing turns red, and the close's report says the "
+            "count is not known (or for how long it was not watched) instead of a 0 nobody "
+            "checked. "
+            "The driver's own counts (late, over, busiest, underruns) go on either way: "
+            "they are the timing, not this. Switching it on again looks for the copy "
+            "afresh, and finding it is not a glitch. The glitch test and measure margin "
+            "have their own ear and do not need it. Remembered on this machine.")
+        self.gt_watch.toggled.connect(self._watch_changed)
+        self.gt_red.setEnabled(self.gt_watch.isChecked())    # nothing to turn red without it
         for b in (self.gt_btn, self.gt_measure):
             b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
             b.setStyleSheet("padding: 2px 8px; font-size: 11px;")
@@ -9585,7 +9960,12 @@ All three sit next to the program.</li>
         self.gt_lbl.setVisible(False)
         self._gt_cal, self._gt_text, self._gt_hold = None, "", 0.0
         form.addRow("Audio input", self.through_on)
-        form.addRow("", self._io_row([self.rt_btn, self.gt_btn, self.gt_measure, self.gt_red,
+        # the clock cap sits here with the glitch tools: the Stats row, where
+        # the other two machine ticks are, has no width left at a laptop's
+        cap_gap = QWidget()
+        cap_gap.setFixedWidth(10)
+        form.addRow("", self._io_row([self.rt_btn, self.gt_btn, self.gt_measure, self.gt_watch,
+                                      self.gt_red, cap_gap, self._cap_tick(), self.clock_cap_btn,
                                       (self.rt_lbl, 1)]))
         form.addRow("", self.gt_lbl)
         form.addRow("", self._row([("device", self.through_in),
@@ -9642,7 +10022,16 @@ All three sit next to the program.</li>
             "left on the machine, and with the audio stream open its DSP load "
             "and xruns.")
         self.video_stats.toggled.connect(self._toggle_stats)
-        form.addRow("Stats", self.video_stats)
+        gap, gap2, gap3 = QWidget(), QWidget(), QWidget()
+        gap.setFixedWidth(18)
+        gap2.setFixedWidth(18)
+        gap3.setFixedWidth(18)
+        # the programs started with Gacha, the core parking tick and the
+        # audio thread's own core share the row: the tab is as tall as a
+        # laptop's screen already
+        form.addRow("Stats", self._io_row([self.video_stats, gap, "start with Gacha",
+                                           self._apps_button(), gap2, self._unpark_tick(),
+                                           gap3, self._own_core_tick(), (QWidget(), 1)]))
 
     def _tab_general(self):
         form = QFormLayout()
@@ -9708,8 +10097,8 @@ All three sit next to the program.</li>
                               "settings are forgotten, every knob lands on its default and the "
                               "MIDI map goes back to the stock one, here and now; the sound "
                               "card, the MIDI ports, the MIDI "
-                              "out, the Erae, Link, the video inputs and the ticked samples "
-                              "and videos stay; asks first.")
+                              "out, the Erae, Link, the video inputs, the programs started "
+                              "with Gacha and the ticked samples and videos stay; asks first.")
         values_btn.clicked.connect(lambda: self._reset_settings(values_only=True))
         # a set: the same values and the pools in a JSON file, for another
         # day or another machine; loading one lands it live
@@ -9720,8 +10109,9 @@ All three sit next to the program.</li>
                             "ticked samples and videos, to a JSON file (the sets folder by "
                             "default): the knobs, ticks and menus, the effect settings, the "
                             "LFOs, the macros, the scenes, the M:C tab, the VST inserts, the "
-                            "takes' settings. The sound card, MIDI, the Erae, Link and the "
-                            "video inputs are not in it, so a set loads on any machine.")
+                            "takes' settings. The sound card, MIDI, the Erae, Link, the "
+                            "video inputs and the programs started with Gacha are not in "
+                            "it, so a set loads on any machine.")
         save_btn.clicked.connect(self._save_set)
         load_btn = QPushButton("load set...")
         load_btn.setObjectName("small")
@@ -9739,9 +10129,514 @@ All three sit next to the program.</li>
         return self._wrap(form)
 
     # the settings groups that are the hardware (the sound card, MIDI, the
-    # Erae, Link, the video inputs): a set file never carries them, and the
-    # values-only reset keeps them along with the pools
-    HARDWARE_GROUPS = ("audio", "midi", "erae", "clock", "video")
+    # Erae, Link, the video inputs) or this machine's alone (the programs
+    # started with Gacha, the core parking tick, the clock cap): a set file never carries
+    # them, and the values-only reset keeps them along with the pools
+    HARDWARE_GROUPS = ("audio", "midi", "erae", "clock", "video", "apps", "power")
+
+    # ---------- core parking held off while Gacha is open (gacha_power) ----------
+    UNPARK_EVERY = 3000                         # ms between two looks at the active plan
+
+    def _unpark_tick(self):
+        """The Settings tab's "no core parking" tick, on the Stats row.
+        Ticked, the active power plan keeps every core awake for as long as
+        Gacha is open (Windows; the tick is not shown elsewhere): set at
+        launch before the stream opens, looked at again every few seconds
+        (another plan may become the active one), given back at the close.
+        Ticked as shipped. The tick is in the settings as power/unpark;
+        what the plans had, while it is owed to them, as power/owed."""
+        self.power = gacha_power.Unpark(self.settings.value("power/owed", ""))
+        self._unpark_failed = False             # the system said no: said once, not every look
+        self._unpark_timer = QTimer(self)
+        self._unpark_timer.setInterval(self.UNPARK_EVERY)
+        self._unpark_timer.timeout.connect(self._unpark_hold)
+        cb = self.unpark = QCheckBox("no core parking")
+        cb.setToolTip(
+            "Windows parks the processor cores it thinks are not needed, and waking one "
+            "takes long enough to break the sound at a small buffer. Measured on a laptop "
+            "with 19 of its 20 logical processors parked: a stream on ASIO at 128 frames, "
+            "nothing playing, stalled 8 to 19 ms about once every two or three seconds, "
+            "far more with another program at work, and not once with parking off; a "
+            "larger buffer hides only the smaller of these stalls. Ticked, the active "
+            "power plan keeps every core awake while Gacha is open, plugged in and on "
+            "battery (its 'processor performance core parking min cores' at 100 %, what "
+            "powercfg /setacvalueindex SCHEME_CURRENT SUB_PROCESSOR CPMINCORES 100 "
+            "sets; no administrator needed). A plan that becomes the active one later (a "
+            "fan and power tool changing modes) is taken within a few seconds, and every "
+            "plan gets its own values back when Gacha closes or the tick is cleared, at "
+            "the next launch if Gacha was killed. The log says what was set, what was "
+            "given back and how many processors are still parked. The cost measured: "
+            "0.4 W at idle. Ticked as shipped; remembered on this machine, never part "
+            "of a set.")
+        if not gacha_power.available():                  # (hidden where it does not apply; never
+            cb.hide()                                    # setVisible(True) here: the tick has no
+                                                         # parent yet, and would flash as a window)
+        cb.setChecked(gacha_power.available()            # on as shipped
+                      and self.settings.value("power/unpark", True, type=bool))
+        cb.toggled.connect(self._unpark_changed)
+        return cb
+
+    def _unpark_start(self):
+        """At launch: the hold when the tick is on; what a Gacha that was
+        killed still owes the plans when it is off."""
+        if self.unpark.isChecked():
+            self._unpark_hold()
+            self._unpark_timer.start()
+        elif self.power.owed:
+            self._unpark_release()
+
+    def _unpark_changed(self, on):
+        self.settings.setValue("power/unpark", bool(on))
+        self._unpark_failed = False
+        if on:
+            self._unpark_hold()
+            self._unpark_timer.start()
+        else:
+            self._unpark_timer.stop()
+            self._unpark_release()
+
+    def _unpark_hold(self):
+        """One look at the active plan (the timer's too): parking off where
+        it is not, the plan's own values kept for the way back."""
+        try:
+            line = self.power.hold()
+        except OSError as err:
+            if not self._unpark_failed:
+                self._unpark_failed = True
+                self.log.appendPlainText(f"power: core parking stays as it is: {err}")
+            return
+        self._unpark_failed = False
+        if line:
+            self.settings.setValue("power/owed", self.power.dump())
+            self.settings.sync()                # on disk now: it is what a crash leaves behind
+            self.log.appendPlainText(line)
+            QTimer.singleShot(2000, self._unpark_count)
+
+    def _unpark_release(self):
+        """Every plan touched gets its own values back."""
+        try:
+            lines = self.power.release()
+        except OSError as err:
+            lines = [f"power: a plan's core parking could not be given back: {err}"]
+        if self.power.owed:
+            self.settings.setValue("power/owed", self.power.dump())
+        else:
+            self.settings.remove("power/owed")
+        self.settings.sync()
+        if not getattr(self, "_closing", False):
+            for line in lines:
+                self.log.appendPlainText(line)
+        return lines
+
+    def _unpark_count(self):
+        """A moment after a hold: did it take? The parked processors,
+        counted, into the log."""
+        if not getattr(self, "_closing", False) and self.unpark.isChecked():
+            self.log.appendPlainText("power: " + gacha_power.said_parked())
+
+    # ---------- the clock capped while Gacha is open (gacha_power.Cap) ----------
+    CAP_PICKS = tuple(range(3000, 5001, 200))   # the caps on the button's menu, MHz
+
+    def _cap_tick(self):
+        """The Settings tab's "clock cap" tick and the button with its MHz,
+        on the glitch tools' row after "red on a glitch". Ticked, the
+        active power plan lets the cores the audio thread runs on (the
+        performance cores where there are two kinds) go no faster than the
+        button says for as long as Gacha is open: set at launch before the
+        stream opens, looked at again every few seconds (another plan may
+        become the active one), given back at the close. Shown where the
+        plan's limit can be read (Windows). Ticked as shipped. In the
+        settings: power/cap (the tick), power/cap_mhz (the button's value)
+        and, while it is owed to them, what the plans had as
+        power/cap_owed."""
+        self.power_cap = gacha_power.Cap(self.settings.value("power/cap_owed", ""),
+                                         self.settings.value("power/cap_mhz", gacha_power.CAP_MHZ))
+        self._cap_failed = False                # the system said no: said once, not every look
+        self._cap_seeing = False                # the clock is being measured (one at a time)
+        self._cap_timer = QTimer(self)
+        self._cap_timer.setInterval(self.UNPARK_EVERY)
+        self._cap_timer.timeout.connect(self._cap_look)
+        have = gacha_power.can_cap()
+        cb = self.clock_cap = QCheckBox("clock cap")
+        # a small button as the row's others (a box would be taller than the row)
+        btn = self.clock_cap_btn = QPushButton(f"{self.power_cap.mhz} MHz")
+        btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        btn.setStyleSheet("padding: 2px 8px; font-size: 11px;")
+        menu = self.clock_cap_menu = QMenu(btn)
+        menu.setProperty("role", "pick")
+        self._cap_acts = {}                     # the menu's values: {MHz: its action}
+        for mhz in sorted({*self.CAP_PICKS, self.power_cap.mhz}):
+            act = menu.addAction(f"{mhz} MHz")
+            act.setCheckable(True)
+            act.setChecked(mhz == self.power_cap.mhz)
+            act.triggered.connect(lambda _on=False, v=mhz: self._cap_pick(v))
+            self._cap_acts[mhz] = act
+        btn.setMenu(menu)
+        tip = (
+            "A processor that runs one core as fast as it can go takes its clock down the "
+            "moment the other cores have work, and at its heat limit it does so in steps, "
+            "each a short stop. Measured on a laptop with 6 performance and 8 efficiency "
+            "cores and a 95 degree limit, the audio thread alone on its core: a buffer's "
+            "work 1.0 ms with the rest of the machine idle and 1.5 ms with it busy, the "
+            "core's clock falling from 190 to 145 % of nominal within a fifth of a second, "
+            "and late buffers that no thread of Gacha explains. Ticked, "
+            f"{gacha_power.cap_cores() if have else 'the processor'} (where the audio thread "
+            "runs) may not go past the frequency on the button while Gacha is open: a clock "
+            "that never goes up has nowhere to fall from. Measured with 3800 MHz: 142 % of "
+            "nominal idle and 137 % loaded, the chip 5 to 15 degrees cooler, a buffer's work "
+            "1.4 ms idle and 1.6 loaded (1.0 and 1.6 without). So the price is everything on "
+            "those cores running at the cap at the most, a buffer's work and a section's "
+            "render about 40 % longer on a quiet machine, and what it buys is a clock that "
+            "no longer swings: it does not make a busy machine faster, and under a steady "
+            "full load as many buffers came back late with it as without. Whether the swing "
+            "is what clicks is for a set to say. It is the power plan's 'maximum processor "
+            "frequency' (the one for efficiency class 1 on a processor with two kinds of "
+            "core), plugged in and on battery; no administrator needed. A plan that becomes "
+            "the active one later is taken within a few seconds, a new value from the "
+            "button's menu at once, and every plan gets its own limit back when Gacha closes or the tick "
+            "is cleared, at the next launch if Gacha was killed. The log says what was set, "
+            "a few seconds later the clock the cores really ran at, and what was given "
+            "back; the glitch log's session line says the cap. Ticked as shipped, at 3800 "
+            "MHz (untick to leave the clock alone); remembered on this machine, never part "
+            "of a set.")
+        for w in (cb, btn):
+            w.setToolTip(tip)
+            if not have:                                # (never setVisible(True) on a widget with
+                w.hide()                                # no parent yet: it flashes as a window)
+        cb.setChecked(have                              # on as shipped
+                      and self.settings.value("power/cap", True, type=bool))
+        cb.toggled.connect(self._cap_changed)
+        return cb
+
+    def _cap_start(self):
+        """At launch: the cap when the tick is on; what a Gacha that was
+        killed still owes the plans when it is off."""
+        if self.clock_cap.isChecked():
+            self._cap_look()
+            self._cap_timer.start()
+        elif self.power_cap.owed:
+            self._cap_release()
+
+    def _cap_changed(self, on):
+        self.settings.setValue("power/cap", bool(on))
+        self._cap_failed = False
+        if on:
+            self._cap_look()
+            self._cap_timer.start()
+        else:
+            self._cap_timer.stop()
+            self._cap_release()
+            self.glitch_log.capped_at(0)
+
+    def _cap_pick(self, mhz):
+        """A cap picked on the button's menu: remembered, on the button's
+        face, and into the plan at once when the tick is on."""
+        self.power_cap.mhz = gacha_power.Cap.fit(mhz)
+        self.settings.setValue("power/cap_mhz", self.power_cap.mhz)
+        self.clock_cap_btn.setText(f"{self.power_cap.mhz} MHz")
+        for v, act in self._cap_acts.items():
+            act.setChecked(v == self.power_cap.mhz)
+        if self.clock_cap.isChecked():
+            self._cap_look()
+
+    def _cap_look(self):
+        """One look at the active plan (the timer's too): the cap where it
+        is not, the plan's own limits kept for the way back. The glitch
+        log is told what holds, for the session's line."""
+        try:
+            line = self.power_cap.hold()
+        except OSError as err:
+            if not self._cap_failed:
+                self._cap_failed = True
+                self.log.appendPlainText(f"power: the clock stays as it is: {err}")
+            self.glitch_log.capped_at(0)
+            return
+        self._cap_failed = False
+        self.glitch_log.capped_at(self.power_cap.mhz)
+        if line:
+            self.settings.setValue("power/cap_owed", self.power_cap.dump())
+            self.settings.sync()                # on disk now: it is what a crash leaves behind
+            self.log.appendPlainText(line)
+            self._cap_see()
+
+    def _cap_release(self):
+        """Every plan touched gets its own clock limit back."""
+        try:
+            lines = self.power_cap.release()
+        except OSError as err:
+            lines = [f"power: a plan's clock limit could not be given back: {err}"]
+        if self.power_cap.owed:
+            self.settings.setValue("power/cap_owed", self.power_cap.dump())
+        else:
+            self.settings.remove("power/cap_owed")
+        self.settings.sync()
+        if not getattr(self, "_closing", False):
+            for line in lines:
+                self.log.appendPlainText(line)
+        return lines
+
+    def _cap_see(self):
+        """A moment after a hold: did it take? The clock the capped cores
+        really ran at, measured over a second and a half on a thread of
+        its own (the counters take a moment to open, and the window must
+        not wait), then into the log."""
+        if self._cap_seeing:
+            return
+        self._cap_seeing = True
+        seen = []
+
+        def see():
+            time.sleep(1.0)                     # the plan's new value, taken by the system
+            seen.append(gacha_power.clock_seen(1.5))
+
+        threading.Thread(target=see, name="gacha-clock-seen", daemon=True).start()
+        QTimer.singleShot(3200, lambda: self._cap_seen(seen, 0))
+
+    def _cap_seen(self, seen, tries):
+        if getattr(self, "_closing", False):
+            return
+        if not seen and tries < 12:
+            QTimer.singleShot(500, lambda: self._cap_seen(seen, tries + 1))
+            return
+        self._cap_seeing = False
+        if seen and self.clock_cap.isChecked():
+            self.log.appendPlainText("power: " + gacha_power.said_clock(seen[0], self.power_cap.mhz))
+
+    # ---------- a core of its own for the audio thread (gacha_audio.claim_core) ----------
+    def _own_core_tick(self):
+        """The Settings tab's "audio on its own core" tick, on the Stats
+        row. Ticked, the engine's audio thread is kept to one performance
+        core (the last one, both its threads) and every other thread of
+        Gacha, the window's and the engine's, off that core. Shown where
+        the machine has such a core to give (Windows, four performance
+        cores or more). Ticked as shipped; in the settings as
+        audio/own_core."""
+        cb = self.own_core = QCheckBox("audio on its own core")
+        self._placed_said = ""                  # the engine's word on it, as last put in the log
+        numbers = audio_core()[2]
+        span = "-".join(str(n) for n in (numbers[0], numbers[-1])) if len(numbers) > 1 else \
+            "".join(str(n) for n in numbers)
+        cb.setToolTip(
+            "Windows moves the audio thread, which wakes for every buffer, to whatever "
+            "processor is free at that moment: in a set at 128 frames it began six buffers "
+            "in ten on another core than the one before, its caches cold, and now and then "
+            "on an efficiency core, where about one buffer in ten came back late (a quarter "
+            "of that set's stalls). Ticked, the thread has one performance core to itself "
+            f"(processors {span} here: the last one, both its halves) and the rest of "
+            "Gacha, the window with its video and its rendering and the engine's other "
+            "threads, keeps off it, so nothing of ours takes the core's other half either. "
+            "Measured on a MOTU M6 at 128 frames with eight other processes moving memory "
+            "about: 250 stalls a minute as Windows places the thread, none on its own "
+            "core; keeping it to the performance cores without clearing one made it worse "
+            "(900). The window loses that one core for its own work. Other programs are "
+            "not touched and may still use it. Ticked as shipped; remembered on this "
+            "machine, never part of a set.")
+        have = bool(numbers)
+        if not have:                                    # (as the other two ticks: no setVisible(True)
+            cb.hide()                                   # before the row takes it)
+        cb.setChecked(have and self.settings.value("audio/own_core", True, type=bool))
+        cb.toggled.connect(self._own_core_changed)
+        return cb
+
+    def _own_core_start(self):
+        """At launch, before the stream opens: the window's own threads off
+        the audio core when the tick is on."""
+        if self.own_core.isChecked():
+            self._own_core_window(True)
+
+    def _own_core_window(self, on):
+        """The window's part: its own threads off the audio core, or back.
+        Said only when it does not take: the engine says the rest, once its
+        audio thread has the core (_own_core_said)."""
+        if not keep_off_audio_core(on) and on:
+            self.log.appendPlainText("audio: the window could not be kept off the audio thread's core")
+
+    def _own_core_changed(self, on):
+        self.settings.setValue("audio/own_core", bool(on))
+        self._own_core_window(bool(on))
+        la = self.through
+        if la is not None:
+            la.own_core = bool(on)                       # the engine: its audio thread, its others
+        if not on:
+            self.log.appendPlainText("audio: the audio thread runs wherever Windows puts it again")
+
+    def _own_core_said(self, s):
+        """From the poll: the engine's own word that its audio thread has
+        the core, into the log once a stream (and once more when the tick
+        comes back on)."""
+        placed = s.get("placed") or ""
+        if placed != self._placed_said:
+            self._placed_said = placed
+            if placed:
+                self.log.appendPlainText(f"audio: {placed}, the rest of Gacha kept off")
+
+    # ---------- the programs started with Gacha (gacha_apps) ----------
+    def _apps_button(self):
+        """The Settings tab's "start with Gacha" button, on the Stats row
+        (the tab has no height to spare for a list): its face says what is
+        started, its menu holds a tick per program and stays open on them,
+        then add, arguments, only if not running, remove and start now (a
+        ticked program is started at every launch, as a double-click would,
+        unless marked only if not running). Kept in the settings
+        (apps/launch) as this machine's; empty until something is added."""
+        self.apps = gacha_apps.load(self.settings.value("apps/launch", ""))
+        self._apps_subs = []                    # the menu's submenus, to delete on a refill
+        btn = self.apps_btn = QPushButton()
+        btn.setObjectName("small")
+        # as tall as the row's tick, no more: the button must not grow the tab
+        btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Ignored)
+        btn.setToolTip(
+            "Programs started with Gacha: a fan and power tool, a virtual MIDI cable, "
+            "the interface's mixer panel, anything this machine wants up for a show. "
+            "The menu: add... picks a program (or a script, a shortcut, any file the "
+            "system can open), and each one on the list has a tick. Every ticked one is "
+            "started when the window opens, the way a double-click starts it, running "
+            "already or not (a tool that keeps to one copy brings its window up), and "
+            "stays when Gacha quits. Untick to keep an entry without starting it; "
+            "arguments are what a program is started with after its name, as on a "
+            "command line; only if not running leaves a program alone when it is up "
+            "already, for one that would open a second copy; start now does what a "
+            "launch does, and the log says what happened. Remembered on this machine, "
+            "never part of a set.")
+        self.apps_menu = QMenu(btn)
+        self.apps_menu.setProperty("role", "pick")
+        self.apps_menu.setToolTipsVisible(True)
+        btn.setMenu(self.apps_menu)
+        self._apps_fill()
+        return btn
+
+    def _apps_fill(self):
+        """The menu from the entries: a tick each (a tick in a menu keeps it
+        open), then the actions."""
+        menu = self.apps_menu
+        menu.clear()
+        for sub in self._apps_subs:
+            sub.deleteLater()
+        self._apps_subs = []
+        self.apps_ticks = []
+        for i, e in enumerate(self.apps):
+            there = os.path.exists(os.path.expanduser(e["path"]))
+            cb = QCheckBox(gacha_apps.label(e) + ("" if there else "  (not found)"))
+            cb.setChecked(e["on"])
+            cb.setStyleSheet("padding: 3px 14px 3px 8px;")
+            cb.setToolTip(e["path"] + (f"  {e['args']}" if e["args"] else ""))
+            cb.toggled.connect(lambda on, i=i: self._apps_ticked(i, on))
+            act = QWidgetAction(menu)
+            act.setDefaultWidget(cb)
+            menu.addAction(act)
+            self.apps_ticks.append(cb)
+        if self.apps:
+            menu.addSeparator()
+        menu.addAction("add...", self._apps_pick)
+        self.apps_now = None
+        self.apps_once = []                     # the "only if not running" ticks
+        if self.apps:
+            for title, slot, dots in (("arguments", self._apps_args, "..."),
+                                      ("only if not running", None, ""),
+                                      ("remove", self._apps_drop, "")):
+                sub = menu.addMenu(title)
+                sub.setProperty("role", "pick")
+                for i, e in enumerate(self.apps):
+                    if slot is None:            # a tick per program, the submenu staying open
+                        cb = QCheckBox(gacha_apps.label(e))
+                        cb.setChecked(e.get("once", False))
+                        cb.setStyleSheet("padding: 3px 14px 3px 8px;")
+                        cb.setToolTip("Ticked: left alone when it is running already. "
+                                      "Unticked: started every time, as a double-click would.")
+                        cb.toggled.connect(lambda on, i=i: self._apps_once(i, on))
+                        act = QWidgetAction(sub)
+                        act.setDefaultWidget(cb)
+                        sub.addAction(act)
+                        self.apps_once.append(cb)
+                    else:
+                        sub.addAction(gacha_apps.label(e) + dots,
+                                      lambda _checked=False, i=i, slot=slot: slot(i))
+                self._apps_subs.append(sub)
+            self.apps_now = menu.addAction("start now", self._apps_start)
+        self._apps_text()
+
+    def _apps_text(self):
+        """The button's face: none, the one program ticked, or how many."""
+        names = [os.path.basename(e["path"].rstrip("/\\")) or e["path"]
+                 for e in self.apps if e["on"]]
+        self.apps_btn.setText(names[0] if len(names) == 1 else
+                              f"{len(names)} programs" if names else "none")
+        if self.apps_now is not None:
+            self.apps_now.setEnabled(bool(names))
+
+    def _apps_changed(self):
+        """The list changed: into the settings, and the menu made again once
+        the action that asked for it is done (it is one of the menu's)."""
+        self.settings.setValue("apps/launch", gacha_apps.dump(self.apps))
+        QTimer.singleShot(0, self._apps_fill)
+
+    def _apps_once(self, i, on):
+        if 0 <= i < len(self.apps):
+            self.apps[i]["once"] = bool(on)
+            self.settings.setValue("apps/launch", gacha_apps.dump(self.apps))
+
+    def _apps_ticked(self, i, on):
+        if 0 <= i < len(self.apps):
+            self.apps[i]["on"] = bool(on)
+            self.settings.setValue("apps/launch", gacha_apps.dump(self.apps))
+            self._apps_text()
+
+    def _apps_pick(self):
+        start = self.settings.value("apps/folder", "") or gacha_apps.PICK_FOLDER
+        if not start or not os.path.isdir(start):
+            start = str(Path.home())
+        paths, _f = QFileDialog.getOpenFileNames(self, "Start with Gacha", start,
+                                                 gacha_apps.PICK_FILTER)
+        self._apps_add(paths)
+
+    def _apps_add(self, paths):
+        """The picked files onto the list, ticked; one already there is not
+        added twice."""
+        have = {os.path.normcase(os.path.abspath(e["path"])) for e in self.apps}
+        added = 0
+        for p in paths:
+            p = os.path.abspath(p)
+            if os.path.normcase(p) in have:
+                continue
+            have.add(os.path.normcase(p))
+            self.apps.append({"path": p, "args": "", "on": True, "once": False})
+            added += 1
+        if added:
+            self.settings.setValue("apps/folder", os.path.dirname(self.apps[-1]["path"]))
+            self._apps_changed()
+
+    def _apps_args(self, i):
+        if not 0 <= i < len(self.apps):
+            return
+        e = self.apps[i]
+        text, ok = QInputDialog.getText(
+            self, "Arguments", f"{os.path.basename(e['path'])} is started with:",
+            QLineEdit.Normal, e["args"])
+        if ok and text.strip() != e["args"]:
+            e["args"] = text.strip()
+            self._apps_changed()
+
+    def _apps_drop(self, i):
+        if 0 <= i < len(self.apps):
+            del self.apps[i]
+            self._apps_changed()
+
+    def _apps_start(self):
+        """The ticked programs, started on a thread of their own: the shell's
+        call does not return while a program's administrator prompt waits
+        for its answer, and the window must not wait with it."""
+        todo = [dict(e) for e in self.apps if e["on"]]
+        if todo:
+            threading.Thread(target=self._apps_work, args=(todo,), daemon=True,
+                             name="gacha-apps").start()
+
+    def _apps_work(self, todo):
+        for e in todo:
+            for row in gacha_apps.launch([e]):
+                try:
+                    self.apps_said.emit(gacha_apps.say(row))
+                except RuntimeError:            # the window went meanwhile
+                    return
     KEEP_GROUPS = HARDWARE_GROUPS + ("samples", "videos")
     SET_VERSION = 1
 
@@ -9931,6 +10826,7 @@ All three sit next to the program.</li>
         for name, d in (("size", 80), ("smear", 0), ("pitch", 0), ("a", 10), ("r", 250)):
             getattr(self, f"freeze_{name}").setValue(sv(f"perform/freeze_{name}", d, type=int))
         self.burst_len.setValue(sv("perform/burst_ms", 100.0, type=float))
+        self.burst_vol.setValue(int(sv("perform/burst_vol", 100)))
         combo(self.perf_quant, "perform/quant", QUANT_DEFAULT)
         combo(self.perf_drum_kind, "perform/drum_kind", DRUM_SAME)
         combo(self.perf_break_kind, "perform/break_kind", "random")
@@ -10045,8 +10941,9 @@ All three sit next to the program.</li>
                                    "inserts and the takes' settings are forgotten, and the "
                                    "MIDI map goes back to the stock one. The "
                                    "sound card, the MIDI ports, the MIDI out, the "
-                                   "Erae, Link, the video inputs and the ticked samples and "
-                                   "videos stay, and so do the files on disk.")
+                                   "Erae, Link, the video inputs, the programs started with "
+                                   "Gacha and the ticked samples and videos stay, and so do "
+                                   "the files on disk.")
         else:
             ask.setWindowTitle("Forget every saved setting?")
             ask.setText("Forget every saved setting and restart Gacha with its defaults?")
@@ -10818,6 +11715,477 @@ All three sit next to the program.</li>
         self.player.setSource(QUrl.fromLocalFile(str(path)))
         self.player.play()
         self.now_playing.setText(path.name)
+
+    # ---------- the recordings tab ----------
+    def _build_recordings(self):
+        """The Recordings tab of the lists pane: the performances recorded
+        with Ctrl+R (recordings/, gacha_showrec), the newest first, to
+        listen to again on the player bar. A recording plays round the mix
+        (AppPlayer.setRecording): its master as it was recorded, or its
+        buses, whatever the racks are at. Under the list, the parts to
+        hear, then the selected recording's sections (its meta.json) and
+        the glitches heard while it was made (logs/glitches.log), to jump
+        to. The folder is read on a thread, the first time the tab is
+        shown and at every Refresh after."""
+        self._recs = {}                             # folder name -> its row of gacha_showrec.listing()
+        self._rec_glitches = {}                     # folder name -> the glitches heard in it
+        self._recs_seen = False                     # the tab was shown once: the folder is read
+        self._recs_asked = 0                        # the readings asked for
+        self._recs_select = None                    # a folder name to select when the list comes
+        self._rec_marks_of = None                   # the folder name the marks list shows
+        self._rec_sec_rows = []                     # ...its sections: (ms, the list's row)
+        self._rec_sec_now = -1                      # ...and the one the playhead is in
+        self._rec_bold = None                       # the folder name of the row in bold (it plays)
+        self._rec_starved = 0                       # the engine's late reads already said
+        self.recs_listed.connect(self._recs_fill)
+        master, buses = gacha_showrec.MASTER, gacha_showrec.BUSES
+        tree = self.recs_tree = QTreeWidget()
+        tree.setColumnCount(4)
+        tree.setHeaderLabels(["recorded", "length", "sections", "glitches"])
+        tree.setRootIsDecorated(False)
+        tree.setUniformRowHeights(True)
+        tree.setSelectionMode(QTreeWidget.ExtendedSelection)
+        hdr = tree.header()
+        hdr.setStretchLastSection(False)
+        hdr.setMinimumSectionSize(20)
+        hdr.setStyleSheet("font-size: 12px;")       # its words small, the counts' columns narrow:
+        hdr.setSectionResizeMode(0, QHeaderView.Stretch)    # the date has the pane's width
+        for col, w in ((1, 50), (2, 52), (3, 50)):
+            hdr.setSectionResizeMode(col, QHeaderView.Fixed)
+            hdr.resizeSection(col, w)
+        tree.setToolTip(
+            "The performances recorded with Ctrl+R (the folders of recordings/), the newest "
+            "first. Double-click one to listen to it on the player bar below: it plays "
+            "round the mix, after the racks, the inserts and the limiter, under the Vol "
+            "slider alone, so it sounds as it was recorded whatever the knobs are at now, "
+            "and what else plays is simply added. Nothing moves the picture, the tempo or "
+            "the MIDI out. Not while a performance is being recorded. Several rows can be "
+            "selected (Ctrl, Shift) to delete them; a right-click has the menu.")
+        tree.itemDoubleClicked.connect(lambda it, _col: self._rec_play(it.data(0, Qt.UserRole)))
+        tree.currentItemChanged.connect(lambda cur, _prev: self._rec_marks_fill(cur))
+        tree.setContextMenuPolicy(Qt.CustomContextMenu)
+        tree.customContextMenuRequested.connect(self._rec_menu)
+        self.rec_parts = {}
+        for part in gacha_showrec.PARTS:
+            b = QPushButton(part)
+            b.setCheckable(True)
+            b.setChecked(part == master)
+            if part == master:
+                b.setObjectName("small")
+                b.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                b.setMinimumWidth(72)               # (lit, its word is in bold: wider than its hint)
+            else:                                   # six in a row of the pane: tight, and they
+                b.setObjectName("part")             # give way before the pane does
+                b.setMinimumWidth(1)
+            if part == master:
+                b.setToolTip("Listen to the master: master.wav, the output as the room heard "
+                             "it, sample for sample at a Vol of 100")
+            else:
+                b.setToolTip(f"Listen to the {part} bus instead of the master ({part}.flac): "
+                             "as it was recorded, after its rack and its F key, before the "
+                             "freeze, the inserts, the volume and the limiter. Several lit "
+                             "are summed (all six: the show before its master chain); where "
+                             "the sum would pass full scale it is turned down, not clipped. "
+                             "With none lit, the master again. A change while it plays is "
+                             "heard at once, from the same place.")
+            b.clicked.connect(lambda _on, p=part: self._rec_part_clicked(p))
+            self.rec_parts[part] = b
+        open_btn = QPushButton("Open folder")
+        open_btn.setObjectName("small")
+        open_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        open_btn.setToolTip("The selected recording's folder in the file manager (its master, "
+                            "its buses, midi.mid, meta.json); recordings/ itself with none "
+                            "selected")
+        open_btn.clicked.connect(self._rec_open_folder)
+        del_btn = QPushButton("Delete\u2026")
+        del_btn.setObjectName("small")
+        del_btn.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+        del_btn.setToolTip("Move the selected recordings, each its whole folder, to the bin, "
+                           "after a question")
+        del_btn.clicked.connect(self._rec_delete)
+        rowa = QHBoxLayout()
+        rowa.setContentsMargins(0, 4, 0, 0)
+        rowa.setSpacing(6)
+        rowa.addWidget(self.rec_parts[master])
+        rowa.addStretch(1)
+        rowa.addWidget(open_btn)
+        rowa.addWidget(del_btn)
+        rowb = QHBoxLayout()
+        rowb.setContentsMargins(0, 0, 0, 4)
+        rowb.setSpacing(2)
+        for part in buses:                          # each as wide as its word, the row's spare
+            rowb.addWidget(self.rec_parts[part])    # width shared out
+        self.rec_marks = QListWidget()
+        self.rec_marks.setToolTip(
+            "The selected recording's sections, each where it landed, and in red the "
+            "glitches the loop watch heard while it was recorded (logs/glitches.log). "
+            "Double-click to listen from there: a section from its first beat, a glitch "
+            "from 3 seconds before (the log has its place to the second, noted a moment "
+            "after it). The section the playhead is in is in bold.")
+        self.rec_marks.itemDoubleClicked.connect(self._rec_mark_jump)
+        marks_lbl = QLabel("Sections and glitches: double-click to listen")
+        marks_lbl.setProperty("role", "sub")
+        marks_lbl.setMinimumWidth(1)
+        self.recs_status = QLabel("")
+        self.recs_status.setProperty("role", "sub")
+        self.recs_status.setMinimumWidth(1)
+        box = QVBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        box.addWidget(tree, stretch=3)
+        box.addLayout(rowa)
+        box.addLayout(rowb)
+        box.addWidget(marks_lbl)
+        box.addWidget(self.rec_marks, stretch=2)
+        box.addWidget(self.recs_status)
+        self.recs_page = QWidget()
+        self.recs_page.setLayout(box)
+        return self.recs_page
+
+    def _recs_open(self):
+        """The Recordings tab shown: the first time, the folder is read."""
+        if not self._recs_seen:
+            self._recs_seen = True
+            self._recs_refresh()
+
+    def _recs_refresh(self, select=None):
+        """The recordings folder and the glitch log read again, on a thread
+        (a folder the disk has not seen for a while takes it half a second,
+        and the picture must not wait for it); the list follows when they
+        are (_recs_fill). Before the tab was ever shown nothing is read:
+        it will be then. `select`: a folder name to select in the list."""
+        if select:
+            self._recs_select = select
+        if not self._recs_seen:
+            return
+        self._recs_asked += 1
+        n = self._recs_asked
+        skip = (self._show_rec["folder"].name,) if self._show_rec is not None else ()
+        base, log = RECORDINGS_DIR, LOGS_DIR / "glitches.log"
+        self.recs_status.setText("reading\u2026")
+
+        def work():                                  # nothing of Qt here but the signal
+            try:
+                res = (n, gacha_showrec.listing(base, skip), gacha_showrec.glitch_marks(log), None)
+            except Exception as e:                   # noqa: BLE001 - said in the tab
+                res = (n, [], {}, str(e) or type(e).__name__)
+            try:
+                self.recs_listed.emit(res)
+            except RuntimeError:                     # the window closed meanwhile
+                pass
+        threading.Thread(target=work, name="gacha-recordings", daemon=True).start()
+
+    @staticmethod
+    def _size_text(n):
+        return f"{n / 2 ** 30:.1f} GB" if n >= 2 ** 30 else f"{n / 2 ** 20:.0f} MB"
+
+    @staticmethod
+    def _rec_when(when):
+        """A recording's date and time as the list and the player bar say
+        it, in the width they have: without the year when it is this one."""
+        return when[5:] if when.startswith(time.strftime("%Y-")) else when
+
+    @staticmethod
+    def _rec_long(seconds):
+        s = int(seconds)
+        if s >= 3600:
+            return f"{s // 3600} h {s % 3600 // 60:02d}"
+        return f"{s // 60} min" if s >= 60 else f"{s} s"
+
+    def _recs_fill(self, res):
+        """The list from a reading of the folder: the row that was the
+        current one stays so (or the one asked for), the selection too."""
+        n, rows, glitches, err = res
+        if n != self._recs_asked:
+            return                                   # a later reading is on its way
+        tree = self.recs_tree
+        cur = tree.currentItem()
+        keep = self._recs_select or (cur.data(0, Qt.UserRole) if cur is not None else None)
+        self._recs_select = None
+        chosen = {it.data(0, Qt.UserRole) for it in tree.selectedItems()}
+        self._recs = {r["name"]: r for r in rows}
+        self._rec_glitches = glitches
+        self._rec_bold = None
+        red = QBrush(QColor(255, 120, 90))
+        right = Qt.AlignRight | Qt.AlignVCenter
+        tree.blockSignals(True)
+        tree.clear()
+        for r in rows:
+            g = len(glitches.get(r["name"], ()))
+            it = QTreeWidgetItem([self._rec_when(r["when"]), self._fmt(r["seconds"] * 1000.0),
+                                  str(len(r["sections"])) if r["sections"] else "",
+                                  str(g) if g else ""])
+            it.setData(0, Qt.UserRole, r["name"])
+            tip = (f"{r['folder']}\n"
+                   f"{', '.join(gacha_showrec.part_file(p) for p in r['parts'])}  \u00b7  "
+                   f"{self._size_text(r['size'])}"
+                   + (f"  \u00b7  {r['bpm']:g} bpm" if isinstance(r["bpm"], (int, float)) else ""))
+            if not r["whole"]:
+                tip += ("\nIt was not stopped (no meta.json): no sections, and its length is "
+                        "read from the file")
+            if r["clipped"]:
+                tip += (f"\n{r['clipped']} samples passed full scale in the buses and are "
+                        "clipped in their files (the master had its limiter)")
+            if r["error"]:
+                tip += f"\nWhile it recorded: {r['error']}"
+            if g:
+                tip += f"\n{g} glitch{'es' if g > 1 else ''} heard while it was recorded"
+            for col in range(4):
+                it.setToolTip(col, tip)
+                if col:
+                    it.setTextAlignment(col, right)
+            if g:
+                it.setForeground(3, red)
+            tree.addTopLevelItem(it)
+            if r["name"] == keep:
+                tree.setCurrentItem(it)
+            elif r["name"] in chosen:
+                it.setSelected(True)
+        tree.blockSignals(False)
+        self._rec_marks_fill(tree.currentItem())
+        self._rec_faces()
+        if err:
+            self.recs_status.setText(f"recordings/ could not be read: {err}")
+        elif not rows:
+            self.recs_status.setText("no recording yet: Ctrl+R, or record performance on "
+                                     "the Perform tab, makes one")
+        else:
+            self.recs_status.setText(
+                f"{len(rows)} recording{'s' if len(rows) > 1 else ''}  \u00b7  "
+                f"{self._size_text(sum(r['size'] for r in rows))}  \u00b7  "
+                f"{self._rec_long(sum(r['seconds'] for r in rows))}")
+
+    def _rec_marks_fill(self, item):
+        """The marks list: the sections and the glitches of the recording
+        in `item` (a row of the list), in the order of their times."""
+        lst = self.rec_marks
+        lst.clear()
+        self._rec_sec_rows, self._rec_sec_now = [], -1
+        name = item.data(0, Qt.UserRole) if item is not None else None
+        self._rec_marks_of = name
+        r = self._recs.get(name)
+        if r is None:
+            return
+        rows = [(t, 0, what, None) for t, what in r["sections"]]
+        heard = {}                                   # the glitches, those of one second as one
+        for t, cause, around in self._rec_glitches.get(name, ()):
+            g = heard.setdefault(int(t), [0, "", ""])
+            g[0] += 1
+            g[1], g[2] = g[1] or cause, g[2] or around
+        rows += [(float(t), 1, None, g) for t, g in heard.items()]
+        red = QBrush(QColor(255, 120, 90))
+        for t, kind, what, g in sorted(rows, key=lambda x: (x[0], x[1])):
+            if kind == 0:
+                it = QListWidgetItem(f"{self._fmt(t * 1000.0)}  {what}")
+                it.setData(Qt.UserRole, (name, int(t * 1000.0)))
+                self._rec_sec_rows.append((int(t * 1000.0), lst.count()))
+            else:
+                it = QListWidgetItem(f"{self._fmt(t * 1000.0)}  glitch"
+                                     + (f" \u00d7{g[0]}" if g[0] > 1 else "")
+                                     + (f" ({g[1]})" if g[1] else ""))
+                it.setData(Qt.UserRole, (name, int(max(0.0, t - 3.0) * 1000.0)))
+                it.setForeground(red)
+                it.setToolTip((f"around it: {g[2]}\n" if g[2] else "")
+                              + "A double-click listens from 3 s before it. The whole line "
+                                "is in logs/glitches.log.")
+            lst.addItem(it)
+        if self.player.replaying:
+            self._rec_at(self.player.position())
+
+    def _rec_at(self, pos):
+        """The section the playhead is in, bold in the marks list, when the
+        list shows the recording that plays."""
+        rows, rec = self._rec_sec_rows, self.player.recording
+        if not rows or rec is None or Path(rec[0]).name != self._rec_marks_of:
+            now = -1
+        else:
+            now = bisect.bisect_right([ms for ms, _row in rows], pos) - 1
+        if now == self._rec_sec_now:
+            return
+        for k, bold in ((self._rec_sec_now, False), (now, True)):
+            it = self.rec_marks.item(rows[k][1]) if 0 <= k < len(rows) else None
+            if it is not None:
+                f = it.font()
+                f.setBold(bold)
+                it.setFont(f)
+        self._rec_sec_now = now
+
+    def _rec_parts(self):
+        """The parts to hear, as the buttons say: the master, or the lit buses."""
+        b = self.rec_parts
+        if b[gacha_showrec.MASTER].isChecked():
+            return (gacha_showrec.MASTER,)
+        return tuple(p for p in gacha_showrec.BUSES if b[p].isChecked()) or (gacha_showrec.MASTER,)
+
+    def _rec_part_clicked(self, part):
+        """A part's button: the master is alone or out (a click on it puts
+        every bus out; with no bus lit it comes back), and the recording
+        that plays follows at once, from where it is."""
+        b, master, buses = self.rec_parts, gacha_showrec.MASTER, gacha_showrec.BUSES
+        if part == master:
+            for p in buses:
+                b[p].setChecked(False)
+            b[master].setChecked(True)
+        else:
+            b[master].setChecked(not any(b[p].isChecked() for p in buses))
+        if self.player.replaying:
+            parts = self._rec_parts()
+            self.player.setParts(parts)
+            self._rec_note_qt(parts)
+            self._rec_faces()
+
+    def _rec_note_qt(self, parts):
+        if len(parts) > 1 and not self.player.on_stream:
+            self.log.appendPlainText("recordings: buses are summed by the audio stream, which is "
+                                     f"not open (Settings tab): {parts[0]} plays alone")
+
+    def _rec_blocked(self):
+        """True, with a line in the log, while the performance is being
+        recorded: nothing but the performance is on the outputs then."""
+        if self._show_rec is None:
+            return False
+        self.log.appendPlainText("recordings: not while the performance is being recorded "
+                                 "(Ctrl+R stops it)")
+        return True
+
+    def _rec_play(self, name, ms=0):
+        """Listen to the recording in the folder `name` of recordings/,
+        from `ms`: the parts the buttons say, on the player bar."""
+        r = self._recs.get(name)
+        if r is None or self._rec_blocked():
+            return
+        parts = self._rec_parts()
+        self._song_let_go()
+        self.player.stop()
+        self.player.setRecording(str(r["folder"]), parts, int(ms))
+        self.player.play()
+        self._rec_starved = 0
+        self._rec_note_qt(parts)
+        self._rec_faces()
+
+    def _rec_faces(self):
+        """The recording the player holds: its row in bold, its name and
+        its parts over the player bar."""
+        rec = self.player.recording
+        name = Path(rec[0]).name if rec is not None else None
+        if name != self._rec_bold:
+            tree = self.recs_tree
+            for i in range(tree.topLevelItemCount()):
+                it = tree.topLevelItem(i)
+                on = it.data(0, Qt.UserRole) == name
+                f = it.font(0)
+                if f.bold() != on:
+                    f.setBold(on)
+                    it.setFont(0, f)
+            self._rec_bold = name
+        if rec is not None:
+            r = self._recs.get(name)
+            parts = rec[1]
+            self.now_playing.setText(
+                f"{self._rec_when(r['when']) if r else name} ["
+                + (" + ".join(parts) if len(parts) < 3 else f"{len(parts)} buses") + "]")
+
+    def _rec_mark_jump(self, item):
+        """A section or a glitch double-clicked: listen from there."""
+        d = item.data(Qt.UserRole)
+        if not d:
+            return
+        name, ms = d
+        rec = self.player.recording
+        if rec is None or Path(rec[0]).name != name:
+            self._rec_play(name, ms)
+        elif not self._rec_blocked():
+            self.player.setPosition(ms)
+            if self.player.playbackState() != QMediaPlayer.PlayingState:
+                self.player.play()
+
+    def _rec_open_folder(self):
+        it = self.recs_tree.currentItem()
+        r = self._recs.get(it.data(0, Qt.UserRole)) if it is not None else None
+        target = Path(r["folder"]) if r else RECORDINGS_DIR
+        if target.is_dir():
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(target)))
+        else:
+            self.log.appendPlainText(f"recordings: {target} is not there")
+
+    def _rec_menu(self, pos):
+        it = self.recs_tree.itemAt(pos)
+        if it is None:
+            return
+        n = len(self.recs_tree.selectedItems())
+        menu = QMenu(self.recs_tree)
+        listen = menu.addAction("Listen")
+        folder = menu.addAction("Open its folder")
+        menu.addSeparator()
+        delete = menu.addAction("Delete\u2026" if n <= 1 else f"Delete the {n} selected\u2026")
+        act = menu.exec(self.recs_tree.viewport().mapToGlobal(pos))
+        if act is listen:
+            self._rec_play(it.data(0, Qt.UserRole))
+        elif act is folder:
+            self.recs_tree.setCurrentItem(it)
+            self._rec_open_folder()
+        elif act is delete:
+            self._rec_delete()
+
+    def _rec_delete(self):
+        """The selected recordings to the bin, after a question; one that
+        the player holds is let go of first (the engine has its files
+        open). Where the bin will not take a folder, a second question
+        before it is deleted for good."""
+        rows = [self._recs[n] for n in (it.data(0, Qt.UserRole) for it in self.recs_tree.selectedItems())
+                if n in self._recs]
+        if not rows:
+            return
+        one = len(rows) == 1
+        size = self._size_text(sum(r["size"] for r in rows))
+        ask = QMessageBox(self)
+        ask.setIcon(QMessageBox.Warning)
+        ask.setWindowTitle("Delete the recording?" if one else "Delete the recordings?")
+        ask.setText(f"Move the recording of {rows[0]['when']} to the bin?" if one
+                    else f"Move {len(rows)} recordings to the bin?")
+        ask.setInformativeText(
+            (f"Its folder, {size}" if one else f"Their folders, {size} in all")
+            + ": the master, the buses, the MIDI file and the sections. "
+            + ("It" if one else "They") + " can be taken back out of the bin.")
+        ask.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+        ask.setDefaultButton(QMessageBox.Cancel)
+        if ask.exec() != QMessageBox.Yes:
+            return
+        left = []
+        for r in rows:
+            held = self.player.recording
+            if held is not None and Path(held[0]) == Path(r["folder"]):
+                try:
+                    self.player.closeRecording()     # its files closed in the engine
+                except RuntimeError as e:            # the engine did not answer
+                    self.log.appendPlainText(f"recordings: {e}")
+                self.now_playing.setText("\u2014")
+            if not QFile.moveToTrash(str(r["folder"])):
+                left.append(r)
+        gone = len(rows) - len(left)
+        if gone:
+            self.log.appendPlainText(f"recordings: {gone} moved to the bin")
+        if left:
+            ask = QMessageBox(self)
+            ask.setIcon(QMessageBox.Warning)
+            ask.setWindowTitle("Delete for good?")
+            ask.setText(f"{len(left)} could not be moved to the bin. Delete "
+                        + ("it" if len(left) == 1 else "them") + " for good?")
+            ask.setInformativeText("No bin on that disk, or a file of it is open in another "
+                                   "program. Deleted this way nothing brings "
+                                   + ("it" if len(left) == 1 else "them") + " back: "
+                                   + ", ".join(r["name"] for r in left[:6])
+                                   + ("\u2026" if len(left) > 6 else ""))
+            ask.setStandardButtons(QMessageBox.Yes | QMessageBox.Cancel)
+            ask.setDefaultButton(QMessageBox.Cancel)
+            if ask.exec() == QMessageBox.Yes:
+                for r in left:
+                    try:
+                        shutil.rmtree(r["folder"])
+                        self.log.appendPlainText(f"recordings: {r['name']} deleted")
+                    except OSError as e:
+                        self.log.appendPlainText(f"recordings: {r['name']} not deleted: {e}")
+        self._recs_refresh()
 
     # ---------- small ui helpers ----------
     @staticmethod
@@ -11868,6 +13236,8 @@ All three sit next to the program.</li>
     def _lists_tab_changed(self, i):
         if self.lists_tabs.widget(i) is self.radio_page:
             self._radio_open()
+        elif self.lists_tabs.widget(i) is self.recs_page:
+            self._recs_open()
 
     def _radio_open(self):
         """The Radio tab shown: the first time, the genres and the countries
@@ -12386,6 +13756,7 @@ All three sit next to the program.</li>
         if self._fullscreen:
             self.toggle_fullscreen()            # whichever window had it
         self.hide_timer.stop()
+        self._ui_key = None                     # hidden by its key or not: it shows
         self._show_ui()
         if on:
             win = PictureWindow(self)
@@ -12458,7 +13829,8 @@ All three sit next to the program.</li>
         re-picked as for a new song. Off: capture closes, songs work again."""
         self._sec_idx = -1
         if on:
-            self.player.stop()
+            if not self.player.replaying:            # (a recording listened to plays round the
+                self.player.stop()                   # mix: the live input leaves it be)
             self._sections, self._sec_bounds, self._env = [], [], None
             self._outro = None
             name = self._stream_input()
@@ -12483,15 +13855,12 @@ All three sit next to the program.</li>
             self.log.appendPlainText(
                 f"live: on, {self.live.device_name}, {self.tempo.bpm:.1f} bpm. "
                 "Tap T on the beat, D restarts the bar, L switches off")
-            if self.auto_hide.isChecked():
-                self._hide_ui()
         else:
             self._live_timer.stop()
             if self.live.running:
                 self.live.stop()
                 self.log.appendPlainText("live: off")
             self.live_level.setValue(0)
-            self._arm_hide()
 
     # ---------- perform: live sections ----------
     def _perf_material_key(self):
@@ -12643,6 +14012,7 @@ All three sit next to the program.</li>
             self._shuffle_faces()                     # pressed twice: one new sound
             return
         self._shuffle_queue.append(part)
+        self._did(f"randomize {part} pressed")
         self._shuffle_kick()
         self._shuffle_faces()
 
@@ -12760,9 +14130,11 @@ All three sit next to the program.</li>
         la = self.through
         pl = la.player if la is not None and la.running else None
         if self._perf_playing is sec and pl is not None and pl.playing:
+            t, t0 = time.time(), time.perf_counter()
             pl.replace(out, events, style=getattr(sec, "drum_style", None),
                        root=getattr(sec, "root", None), mode=getattr(sec, "mode", None),
                        sub=getattr(sec, "sub_notes", None), onsets=sec.onsets)
+            self._did(f"randomize {part} handed to the engine", time.perf_counter() - t0, t)
             self._shuffle_landing.append(part)
             self.log.appendPlainText(f"randomize {part}: {what}; on the bar")
         else:
@@ -12792,6 +14164,7 @@ All three sit next to the program.</li>
         if key[0] is None:
             self.log.appendPlainText("perform: no material (record a take, or tick samples or videos)")
             return
+        self._did("next section asked")
         if self._perf_ready is not None and self._perf_ready[0] == key:
             self._perf_play(*self._perf_ready[1:])
             self._perf_ready = None
@@ -12814,10 +14187,12 @@ All three sit next to the program.</li>
         # the ending effect and the ring-out, then the stop
         start_bar = sec.bars // 2 if sec.kind == "outro" else 0
         self._auto_mc_arm(sec)              # the box's moves for it, armed before it is queued
+        t, t0 = time.time(), time.perf_counter()
         pl.queue(stems, sec.events, sec.bpm, sec.bars, bar_t0, start_bar,
                  style=getattr(sec, "drum_style", None), root=getattr(sec, "root", None),
                  mode=getattr(sec, "mode", None), sub=getattr(sec, "sub_notes", None),
                  onsets=getattr(sec, "onsets", None))   # where its samples start: the decay
+        self._did("next section handed to the engine", time.perf_counter() - t0, t)
         if self._shuffle_landing:                     # the queued section replaces everything
             self._shuffle_landing = []
             self._shuffle_faces()
@@ -13016,6 +14391,7 @@ All three sit next to the program.</li>
         pl = self.through.player
         if pl.playing and not pl.filling:
             swell = getattr(self._perf_playing, "swell", None) if kind == "repeat" else None
+            self._did(f"break ({kind}) armed")
             pl.fill(kind, swell)
             if kind == "rewind":
                 self.log.appendPlainText("rewind: on the phrase's last bar, then the same "
@@ -13057,11 +14433,24 @@ All three sit next to the program.</li>
             audio = mat.bank[src]
         off = random.uniform(0.0, max(0.0, len(audio) / E.SR - length))
         clip = cut_burst(audio, E.SR, off, length, self.through.sr)
+        self._did("burst")
         num = self.through.player.fire(clip, now=True)
         frame = take is not None and bool(take.frames)
         self._burst = (num, max(length, self.BURST_MIN_SHOW), take, off) if frame else None
         self.log.appendPlainText(f"burst <- {src} @ {off:.1f} s, {length * 1000:.0f} ms"
                                  + ("" if frame else " (no picture)"))
+
+    def _burst_gain(self):
+        """The bursts' volume as the engine's burst_gain: the slider's square
+        (the racks' taper, unity at the top)."""
+        return (self.burst_vol.value() / 100.0) ** 2
+
+    def _burst_vol_changed(self, value):
+        """The bursts' volume: remembered, and to the engine, which ramps to it."""
+        self.settings.setValue("perform/burst_vol", int(value))
+        la = getattr(self, "through", None)
+        if la is not None:
+            la.burst_gain = self._burst_gain()
 
     def _burst_len_frac(self, x):
         """A knob over 10 ms .. 1 s on a log scale: halfway is 100 ms."""
@@ -13298,13 +14687,13 @@ All three sit next to the program.</li>
         if not a["fired"]:
             if a["how"] == "break" and t >= a["T"] - 2:
                 a["fired"] = True
-                self.perform_break(a["kind"])
+                self._auto_did(self.perform_break, a["kind"])
             elif a["how"] == "next" and t >= a["T"] - 1:
                 a["fired"] = True
-                self.perform_next()
+                self._auto_did(self.perform_next)
         while a["events"] and a["events"][0][0] <= t:
             at, what, args = a["events"].pop(0)
-            self._auto_song_do(what, args, at)
+            self._auto_did(self._auto_song_do, what, args, at)
         for stem, until in list(a["muted"].items()):
             if t >= until:
                 del a["muted"][stem]
@@ -13340,6 +14729,7 @@ All three sit next to the program.</li>
             if cb is None or cb.isChecked() or a["muted"]:
                 return
             cb.setChecked(True)
+            self._did(f"stem {stem} out")
             a["muted"][stem] = at + L
             self.log.appendPlainText(f"auto song: {stem} out for {L:g} bar{'s' if L > 1 else ''}")
         elif what == "ladder":
@@ -13349,6 +14739,7 @@ All three sit next to the program.</li>
             div, hold = run[0]
             a["ladder"] = {"stage": 0, "next": at + hold, "div": self.rep_div.currentText()}
             self.rep_div.setCurrentText(div)
+            self._did("the repeat run")
             self._rep_hold("auto", True)
             shape = ", ".join(dict.fromkeys(d for d, _h in run))
             self.log.appendPlainText(f"auto song: the repeat, {shape} over "
@@ -13356,6 +14747,7 @@ All three sit next to the program.</li>
         elif what == "freeze":
             if self._freeze_sources:
                 return
+            self._did("a freeze")
             self._freeze_hold("auto", True)
             a["freeze_until"] = at + float(args[0])
             self.log.appendPlainText("auto song: a freeze for an eighth")
@@ -13376,6 +14768,7 @@ All three sit next to the program.</li>
             self._auto_song_moves.append((dest, (b % a["bars"]) * 4.0, L * 4.0, amount,
                                           {"close": "in", "rise": "in", "open": "out",
                                            "fall": "out"}.get(shape, "hold")))
+            self._did(f"{stem} decay{'' if what == 'decay' else ' random'} ride")
             self._auto_fx_send()
             span = f"{L:g} bar{'s' if L > 1 else ''}"
             if what == "decay":
@@ -14125,6 +15518,7 @@ All three sit next to the program.</li>
                 self._perf_want = False
             elif what == "shot":
                 if self.through is not None:
+                    self._did("event (one-shot) handed to the engine")
                     self.through.player.fire(r[1])
                     self.log.appendPlainText(f"event <- {r[2]['src']}")
             elif what == "section":
@@ -14200,6 +15594,7 @@ All three sit next to the program.</li>
         self._perf_sounding = True
         if pl.swapped:                                 # the live clock follows the loop
             pl.swapped = False
+            self._did("section on the bar")
             self._show_rec_mark(pl)
             if self._rep_sources:                      # still held: on the new section too
                 self._rep_apply()
@@ -14235,10 +15630,12 @@ All three sit next to the program.</li>
             pl.replaced = False
             if self._shuffle_landing:                  # (the last carries the ones before it)
                 self.log.appendPlainText(f"randomize {', '.join(self._shuffle_landing)}: in")
+                self._did(f"randomize {', '.join(self._shuffle_landing)} on the bar")
                 self._shuffle_landing = []
                 self._shuffle_faces()
         if pl.dropped:                                 # a break ended here: the drop
             pl.dropped = False
+            self._did("a break's drop")
             self._auto_song_plan(pl, only_if_stale=True)   # a rewind's re-drop: a plan anew
             self._perf_drop_t = time.monotonic()
             self.lfo.trigger(self._perf_drop_t)
@@ -14408,6 +15805,10 @@ All three sit next to the program.</li>
             self.log.appendPlainText("recording: the audio stream is not open (Settings, audio)")
             self._show_rec_faces()
             return
+        if self.player.replaying and self.player.playbackState() != QMediaPlayer.StoppedState:
+            self.player.stop()                       # the recording is the performance's alone
+            self.log.appendPlainText("recordings: the one listened to stopped, the performance "
+                                     "is being recorded")
         try:
             folder = show_rec_folder(RECORDINGS_DIR)
         except OSError as e:
@@ -14428,7 +15829,7 @@ All three sit next to the program.</li>
             return
         rec = {"folder": folder, "midi": [], "marks": [], "bpm": float(self.tempo.bpm),
                "lead_ms": float(self.midi_out_lead.value()),
-               "started": time.strftime("%Y-%m-%d %H:%M:%S")}
+               "started": time.strftime("%Y-%m-%d %H:%M:%S"), "mono": time.monotonic()}
         self._show_rec = rec
         self.midi_out.tap = rec["midi"].append       # what leaves the port from now on
         sec = self._perf_playing
@@ -14473,6 +15874,7 @@ All three sit next to the program.</li>
             f"{n_midi} MIDI messages, {len(marks)} sections"
             + (f"  ·  {clipped} samples clipped in the buses" if clipped else "")
             + (f"  ·  error: {info['error']}" if info.get("error") else ""))
+        self._recs_refresh(select=folder.name)       # in the Recordings tab, to listen to again
 
     @staticmethod
     def _show_rec_label(sec):
@@ -14782,17 +16184,23 @@ All three sit next to the program.</li>
             combo.setCurrentIndex(max(0, i))
             combo.blockSignals(False)
 
+    def _rt_say(self, text):
+        """The round-trip test's word, next to its button: on the label,
+        and whole in its tooltip (the label has what the row has left)."""
+        self.rt_lbl.setText(text)
+        self.rt_lbl.setToolTip(text)
+
     def _ping_start(self):
         """The round-trip test: needs the stream open with a live input."""
         la = self.through
         if la is None or not la.running:
-            self.rt_lbl.setText("the audio output is not open")
+            self._rt_say("the audio output is not open")
             return
         if not la.in_name:
-            self.rt_lbl.setText("tick the live input first, with a cable from an output "
-                                "into it")
+            self._rt_say("tick the live input first, with a cable from an output "
+                         "into it")
             return
-        self.rt_lbl.setText("measuring...")
+        self._rt_say("measuring...")
         self.rt_btn.setEnabled(False)
         la.ping()
         self._ping_polls = 0
@@ -14807,32 +16215,69 @@ All three sit next to the program.</li>
             return
         self.rt_btn.setEnabled(True)
         if r is None:
-            self.rt_lbl.setText("no result (stream stopped?)")
+            self._rt_say("no result (stream stopped?)")
             return
-        self.rt_lbl.setText(r["msg"])
+        self._rt_say(r["msg"])
         self.log.appendPlainText(f"audio: round-trip test: {r['msg']}")
 
     # ---- the sound watched (gacha_glitch.LoopWatch): the status, the log, the red
     GLITCH_RED_MS = 3000                             # how long the interface stays red
 
+    def _watch_changed(self, on):
+        """The Settings tab's "report glitches" tick: the engine's loop
+        watch run or not, here and at every stream opened from now on."""
+        self.settings.setValue("audio/glitch_watch", bool(on))
+        self.gt_red.setEnabled(bool(on))
+        la = self.through
+        if la is not None:
+            la.watch.on = bool(on)
+        self.log.appendPlainText(
+            "audio: report glitches is on: outputs 1-2 watched against their loopback copy"
+            if on else
+            "audio: report glitches is off: nothing is compared or counted, and the "
+            "close's report will say so")
+
+    def _did(self, what, took=None, t=None):
+        """Something was pressed, or handed to the engine: kept by the
+        glitch log, which says what was done around a glitch on its line
+        (SessionLog.did). The conductor's own are marked "(auto song)"."""
+        self.glitch_log.did(what + getattr(self, "_did_by", ""), took, t)
+
+    def _auto_did(self, fn, *args):
+        """`fn(*args)` as auto song's doing: what it presses is logged as its."""
+        self._did_by = " (auto song)"
+        try:
+            return fn(*args)
+        finally:
+            self._did_by = ""
+
     def _watch_show(self, s):
         """From the poll: the loop watch's part of the status line (""
-        while no loopback copy has ever been found), and what is new
-        since the last look: a glitch into the log and the interface red,
-        a stall made on purpose red only."""
+        while no loopback copy has ever been found, "glitches not reported"
+        with the tick off), and what is new since the last look: a glitch
+        into the log and the interface red, a stall made on purpose red only."""
         lw = s.get("loop") or {}
-        heard, made = int(lw.get("glitches") or 0), int(lw.get("made") or 0)
-        seen, seen_made = self._lw_seen
-        self._lw_seen = (heard, made)                # (a new stream starts from nothing again)
+        heard = int(lw.get("glitches") or 0)
+        rec = self._show_rec                         # a glitch while the show is recorded: where
+        note = "" if rec is None else (f"recording {rec['folder'].name} at "
+                                       f"{self._fmt(1000 * (time.monotonic() - rec['mono']))}")
+        new, new_made = self.glitch_log.poll(s, note)    # kept: logs/glitches.log, the close's report
+        if not lw.get("on", True):
+            return "glitches not reported"
         pair = lw.get("pair")
         if not pair:
             return ""
-        if heard > seen:
+        if new > 0:
+            last = self.glitch_log.events[-1]
+            why = self.glitch_log.cause(last, stages=False)     # waited, held or worked,
+            stage = (last.get("stall") or {}).get("stage")      # and where the work went
+            if why and stage:
+                why += f", the heaviest stage: {stage}"
             self.log.appendPlainText(
                 f"audio: glitch heard at {time.strftime('%H:%M:%S')} on the loopback (inputs {pair}-"
                 f"{pair + 1}): {heard} so far  ·  late {s.get('late', 0)}  over {s.get('over', 0)}  "
-                f"busiest {s.get('use', 0.0):.0%}")
-        if heard > seen or made > seen_made:
+                f"busiest {s.get('use', 0.0):.0%}" + (f"  ·  {why}" if why else ""))
+        if new > 0 or new_made > 0:
             self._glitch_red()
         state = lw.get("state")
         if state == "other":
@@ -15089,9 +16534,11 @@ All three sit next to the program.</li>
         self.settings.setValue("audio/live_in", self.through_on.isChecked())
         self.settings.setValue("audio/exclusive", self.through_excl.isChecked())
         if self.through is not None:
-            if self.player.streaming and self.player.playbackState() != QMediaPlayer.StoppedState:
+            if self.player.on_stream and self.player.playbackState() != QMediaPlayer.StoppedState:
                 self.player.stop()
-                self.log.appendPlainText("audio: stream reopening, the song stopped")
+                self.log.appendPlainText("audio: stream reopening, the "
+                                         + ("recording listened to" if self.player.replaying
+                                            else "song") + " stopped")
             self._through_timer.stop()
             if self._show_rec is not None:
                 self._show_record_stop()               # its files closed before the stream goes
@@ -15125,8 +16572,12 @@ All three sit next to the program.</li>
         self.through.in_mix = self._in_mix()
         self.through.aux, self.through.aux_only = self._aux()
         self.through.aux_gain = self._aux_gain()
+        self.through.burst_gain = self._burst_gain()
         self.through.meters = self._mix_shown()        # the Mixer tab in view: its meters
         self.through.set_margin(self._margin())        # the driver's margin, if it was measured
+        self.through.watch.on = self.gt_watch.isChecked()   # the loop watch, run or not
+        self.through.own_core = self.own_core.isChecked()   # the audio thread on a core of its own
+        self._placed_said = ""                              # (said again for this stream)
         self.through.inserts = self.inserts
         self._midi_out_apply()
         self.through.start()
@@ -15137,6 +16588,9 @@ All three sit next to the program.</li>
         src = self.through_in.currentText() if in_name else "output only"
         self.log.appendPlainText(f"audio: {src} -> {self.through_out.currentText()}, "
                                  f"{self.through.block} frames at {self.through.sr} Hz")
+        self.glitch_log.stream(", ".join(p for p in (
+            self.through_api.currentText(), self.through_out.currentText(),
+            f"{self.through.sr} Hz", f"block {self.through.block}") if p))
         self._live_follow_input(restart=True)        # the analysis follows the input
         QTimer.singleShot(2500, self._update_afx_status)
 
@@ -15187,6 +16641,7 @@ All three sit next to the program.</li>
                     f"buffers {s['buffer_ms']:.1f} ms  ·  sync {s['delay_ms']:.0f} ms  ·  "
                     f"overflows {s['dropped']}  underruns {s['underruns']}  {timing}  "
                     f"gap {s['gap_ms']:.1f} ms")
+            self._own_core_said(s)                     # the audio thread's own core, into the log
             watch = self._watch_show(s)                # the sound itself against the loopback's copy
             if watch:
                 text += f"  ·  {watch}"
@@ -15452,6 +16907,7 @@ All three sit next to the program.</li>
 
         self.samples_tree.refresh()
         self.videos_tree.refresh()
+        self._recs_refresh()                         # (read on a thread, once its tab was shown)
 
         current = self.mixer_renders.currentItem()
         current_path = current.data(Qt.UserRole) if current else None
@@ -15684,7 +17140,7 @@ All three sit next to the program.</li>
         for the clip: it swaps on the 8-bar pseudo sections the way a song
         does on quiet boundaries."""
         live = self._live_active()
-        idle = not live and self.player.playbackState() != QMediaPlayer.PlayingState
+        idle = not live and not self._song_playing()
         section = idle and self._perf_sounding
         if idle and not section and not self._freeze_sources                 and not any(cb.isChecked() for cb in self.vfx_on.values()):
             return None                         # the clip as it is (a freeze holds it)
@@ -15940,6 +17396,26 @@ All three sit next to the program.</li>
                 and not self._shader_user_off:
             self.shader.setCurrentText(self._prev_shader_choice)
 
+    def _song_playing(self):
+        """A render or a file is playing on the player: a song, for the
+        picture and the racks' clock. Not a recording of the performance
+        listened to again, which plays round the mix and moves neither."""
+        return not self.player.replaying \
+            and self.player.playbackState() == QMediaPlayer.PlayingState
+
+    def _song_let_go(self):
+        """What the last song left for the picture and the MIDI out (its
+        sections, its loudness, its follow plan), forgotten: the player is
+        about to hold something that is not a song."""
+        self._segment = None
+        self._sec_idx = -1
+        self._sections, self._sec_bounds, self._env = [], [], None
+        self._follow = self._follow_cur = self._follow_key = None
+        self._song_visuals_pending = False
+        self._outro = None
+        if self.through is not None:
+            self.through.song.set_events([])
+
     def _play_item(self, item):
         self._play_path(item.data(Qt.UserRole))
 
@@ -15957,6 +17433,8 @@ All three sit next to the program.</li>
         if self.player.playbackState() == QMediaPlayer.PlayingState:
             self.player.pause()
         else:
+            if self.player.replaying and self._rec_blocked():
+                return
             if self.player.source().isEmpty():
                 item = (self.outputs_list.currentItem()
                         or (self.outputs_list.count()
@@ -15973,6 +17451,10 @@ All three sit next to the program.</li>
     def _on_state(self, state):
         self.play_btn.setText(
             "Pause" if state == QMediaPlayer.PlayingState else "Play")
+        if self.player.replaying or getattr(self, "_rec_bold", None) is not None:
+            self._rec_faces()                       # the Recordings tab's row in bold, or no more
+        if self.player.replaying:                   # a recording listened to: no picture of its
+            return                                  # own, and the racks do not come into it
         if state == QMediaPlayer.PlayingState and getattr(self, "_song_visuals_pending", False):
             # the sound has started: now the picture changes with it (the
             # stream reports playing only once its stems are loaded)
@@ -15985,29 +17467,72 @@ All three sit next to the program.</li>
                 and any(sp.value() != AFX_REST[k] for (_c, k), sp in self.afx.items()):
             self.log.appendPlainText("audio fx: the song plays through Qt, the racks do not "
                                      "apply; the audio output is not open (Settings tab)")
-        if state == QMediaPlayer.PlayingState and self.auto_hide.isChecked():
-            self._hide_ui()                 # straight away when a song starts
-        else:
-            self._arm_hide()                # song over, paused or stopped: show
 
-    # ---------- auto-hide of the interface ----------
-    def _visuals_running(self):
-        """A song is playing or live mode is on: the effects are moving."""
-        return self.player.playbackState() == QMediaPlayer.PlayingState \
-            or self._live_active()
+    # ---------- the interface out of the picture's way ----------
+    # Two rules, and nothing else moves it by itself (not a song starting or
+    # ending, not live mode):
+    #   fullscreen, the picture in this window: no interface and no pointer,
+    #     whatever happens, until fullscreen is left
+    #   in a window: with the Video tab's tick on, the interface and the
+    #     pointer go once the mouse has stayed still for the seconds next to
+    #     it, and moving the mouse brings them back
+    # and one hand over both, the interface key (I, toggle_ui): hidden or
+    # shown at once, and it stays so until the key again
+    def _picture_alone(self):
+        """Fullscreen with the picture in this window (in a window of its
+        own the picture has the fullscreen, and the interface stays)."""
+        return self._fullscreen and self.picture_win is None
+
+    def _ui_held_out(self):
+        """Nothing brings the interface back but its key (or fullscreen
+        left): fullscreen, or hidden by the key in a window."""
+        return self._picture_alone() or self._ui_key is False
+
+    def toggle_ui(self):
+        """The interface key: hidden or shown now, in a window and in
+        fullscreen alike, and the key's word stands over the rules. Shown
+        in fullscreen, the interface and the pointer stay (nothing is
+        counted there); hidden in a window, they stay out whatever the
+        mouse does. The key again takes it back; so does fullscreen
+        entered or left, which starts from its own rule. Shown again in a
+        window, the mouse's stillness is counted as ever."""
+        if self.picture_win is not None:        # the picture is elsewhere: nothing to uncover
+            return
+        if self.ui.isVisible():
+            self._ui_key = None if self._picture_alone() else False
+            self.hide_timer.stop()
+            self._hide_ui(force=True)
+        else:
+            self._ui_key = True if self._picture_alone() else None
+            self._show_ui(force=True)
+            self._arm_hide()
 
     def _arm_hide(self, *_):
-        """(Re)start the idle timer while playing; otherwise show the UI."""
-        if self._visuals_running() and self.auto_hide.isChecked():
+        """The count of the mouse's stillness, from zero again. With the
+        tick off there is none and the interface is there; nor is there one
+        in fullscreen, after the key hid it, or with the picture in its own
+        window: there the interface does not change by itself."""
+        if self._ui_held_out() or self.picture_win is not None:
+            self.hide_timer.stop()
+        elif self.auto_hide.isChecked():
             self.hide_timer.start(int(self.hide_after.value() * 1000))
         else:
             self.hide_timer.stop()
             self._show_ui()
 
+    def _idle_hide(self):
+        """The count ran out. Under an open menu, list or dialog the
+        interface stays, and the count starts again."""
+        if QApplication.activePopupWidget() is not None \
+                or QApplication.activeModalWidget() is not None:
+            self._arm_hide()
+        else:
+            self._hide_ui()
+
     def _hide_ui(self, force=False):
         if self.picture_win is not None:        # the picture is elsewhere: nothing to uncover
             return
-        if force or (self._visuals_running() and self.auto_hide.isChecked()):
+        if force or self.auto_hide.isChecked():
             self._travel = 0
             self._last_mouse = None
             self.ui.hide()
@@ -16016,7 +17541,9 @@ All three sit next to the program.</li>
                 self._cursor_hidden = True
             self.backdrop.update()
 
-    def _show_ui(self):
+    def _show_ui(self, force=False):
+        if self._ui_held_out() and not force and not getattr(self, "_closing", False):
+            return                              # fullscreen, or hidden by its key: only the key
         if self._cursor_hidden:
             QApplication.restoreOverrideCursor()
             self._cursor_hidden = False
@@ -16024,12 +17551,21 @@ All three sit next to the program.</li>
             self.ui.show()
             self.backdrop.update()
 
+    def _pointer_used(self):
+        """A click, the wheel, a finger on the screen: the mouse in use as
+        much as when it moves. A hidden interface comes back, the count
+        starts again."""
+        if not self._ui_held_out():
+            self._show_ui()
+            self._arm_hide()
+
     def eventFilter(self, obj, event):
         t = event.type()
         if t == QEvent.MouseMove:
             if self.ui.isVisible():
-                self._arm_hide()            # activity: postpone the hide
-            else:
+                self._arm_hide()            # the mouse moves: the count starts again
+            elif not self._ui_held_out():       # hidden for stillness: not for fullscreen,
+                                                # not by its key
                 pos = event.globalPosition().toPoint()
                 if self._last_mouse is not None:
                     d = pos - self._last_mouse
@@ -16050,13 +17586,20 @@ All three sit next to the program.</li>
             if t == QEvent.KeyPress and event.key() == Qt.Key_Escape \
                     and self._fullscreen and not event.isAutoRepeat():
                 self.toggle_fullscreen()
-            if t == QEvent.KeyPress:
+            if t == QEvent.MouseButtonPress:
+                self._pointer_used()
+            else:
+                # a key plays the show: it neither brings a hidden interface
+                # back nor keeps a shown one, unless it is typed into a text
+                # field, which must not go from under the typing
                 self._hold_key(event, True)
-            if not self.ui.isVisible():
-                self._show_ui()
-            self._arm_hide()
+                if self.ui.isVisible() and (isinstance(obj, QLineEdit) or (
+                        isinstance(obj, QPlainTextEdit) and not obj.isReadOnly())):
+                    self._arm_hide()
         elif t == QEvent.KeyRelease and isinstance(obj, QWidget):
             self._hold_key(event, False)
+        elif t in (QEvent.Wheel, QEvent.TouchBegin, QEvent.TouchUpdate):
+            self._pointer_used()
         return super().eventFilter(obj, event)
 
     def _hold_key(self, event, down):
@@ -16074,12 +17617,30 @@ All three sit next to the program.</li>
         self.holds[ident]("key", down)
 
     def _on_media_status(self, status):
+        if self.player.replaying:                   # a recording listened to
+            if status == QMediaPlayer.InvalidMedia:
+                self.log.appendPlainText("recordings: " + (self.player.replay.error
+                                                           or "it could not be played"))
+            return
         # seek to the slice start once the file is actually loaded
         if self._segment and status in (QMediaPlayer.LoadedMedia,
                                         QMediaPlayer.BufferedMedia):
             if self.player.position() < self._segment[0]:
                 self.player.setPosition(self._segment[0])
     def _on_position(self, pos):
+        if self.player.replaying:                   # a recording listened to: the bar, and the
+            if not self.pos_slider.isSliderDown():  # section it is in (no picture to move)
+                self.pos_slider.setValue(pos)
+            self.time_lbl.setText(f"{self._fmt(pos)} / {self._fmt(self.player.duration())}")
+            self._rec_at(pos)
+            late = self.player.replay.starved
+            if late > self._rec_starved:            # said once a run of them, not per block
+                self.log.appendPlainText(
+                    f"recordings: the disk was late {late - self._rec_starved} time"
+                    f"{'s' if late - self._rec_starved > 1 else ''}, a short silence in what "
+                    "you hear (not in the recording)")
+            self._rec_starved = late
+            return
         if self._segment and pos >= self._segment[1]:
             self._segment = None
             self.player.stop()
@@ -16109,22 +17670,44 @@ All three sit next to the program.</li>
             self.settings.setValue("video/window_geometry", self.picture_win.saveGeometry())
             self.picture_win.close()
         self._lfo_timer.stop()
-        self.lfo.restore_all()                  # the knobs as you set them, into the settings
-        self._live_save(force=True)
-        self.inserts.close_editor()             # a plugin editor still open goes too
+        step = self._close_step                 # (the engine's process may be gone: see there)
+        step(self.lfo.restore_all)              # the knobs as you set them, into the settings
+        step(self._live_save, force=True)
+        step(self.inserts.close_editor)         # a plugin editor still open goes too
         self._show_ui()                         # never leave the cursor hidden
-        self.player.stop()
-        self.live.stop()
+        step(self.player.stop)
+        step(self.live.stop)
         if self.takes.recording:
-            self.takes.stop()
+            step(self.takes.stop)
         if self._show_rec is not None:
-            self._show_record_stop()            # the performance's files closed and complete
-        self._flush_takes()                     # the takes reach the disk now, not during the show
+            step(self._show_record_stop)        # the performance's files closed and complete
+        step(self._flush_takes)                 # the takes reach the disk now, not during the show
+        self._perf_timer.stop()                 # the engine goes: its polls first (one more, due
+        self._through_timer.stop()              # before the app's loop ends, would take a section
+                                                # that played for stopped and call an engine gone)
+        if getattr(self, "_midi_timer", None) is not None:
+            self._midi_timer.stop()             # ...and the MIDI ports' look: a tick after the out
+                                                # port is closed below would open it again ("plugged
+                                                # in since") and write to the engine gone
         if self.through is not None:
-            self.through.stop()
-        self._vst_save()
-        self._vst_watch_stop.set()
+            try:                                # a last look: a glitch of the final moments counts
+                if self.through.running:
+                    self.glitch_log.poll(self.through.stats())
+            except Exception:                   # noqa: BLE001 - the engine may be gone already
+                pass
+            step(self.through.stop)
+        step(self._vst_save)                    # (an engine gone has no chain to tell: the one
+        self._vst_watch_stop.set()              # saved before stays)
         audio_host().shutdown()                 # the engine process, once the chain is saved
+        self._unpark_timer.stop()               # the stream is closed: the power plans get their
+        gave = self._unpark_release()           # core parking back (and no look after this one)
+        self._cap_timer.stop()                  # ...and their clock limit
+        gave = gave + self._cap_release()
+        try:
+            if gave:
+                print("\n".join(gave), flush=True)
+        except (OSError, ValueError, AttributeError):
+            pass                                # no console (pythonw)
         if getattr(self, "midi", None) is not None:
             self.midi.close_all()
         if getattr(self, "midi_out", None) is not None:
@@ -16144,11 +17727,42 @@ All three sit next to the program.</li>
             self.fetch_worker.stop()
         if getattr(self, "split_worker", None) is not None:
             self.split_worker.stop()
+        self._session_report()                  # the console's last words: the glitches heard
         event.accept()
         if getattr(self, "_wipe_settings", False):
             # once the event loop is done: the timers that write settings
             # (the port scans, the audio status) have fired their last by then
             QApplication.instance().aboutToQuit.connect(self._wipe_and_restart)
+
+    def _close_step(self, step, *args, **kwargs):
+        """One step of the close that may have a word for the audio engine.
+        With the engine's process gone already (it died: audio_host().error
+        says how), the step fails on that word and the close goes on with
+        the next one: the ports, the power plan and the session's line in
+        the glitch log are not the engine's to hold back. 2026-12-08: an
+        engine that had crashed ended the close at its first word to it,
+        and the plan stayed capped and unparked with Gacha closed (the next
+        launch and close gave it back). Whatever else a step raises is
+        raised."""
+        try:
+            return step(*args, **kwargs)
+        except RuntimeError as e:
+            gone = audio_host().error
+            if not gone or str(e) != str(gone):
+                raise
+            return None
+
+    def _session_report(self):
+        """At the close, once: the session's glitches into the log file and
+        onto the console the app was launched from, the count its last
+        line. Nothing when there is no console (pythonw)."""
+        if getattr(self, "_reported", False):
+            return
+        self._reported = True
+        try:
+            print("\n".join(self.glitch_log.close()), flush=True)
+        except (OSError, ValueError, AttributeError):
+            pass
 
     def _wipe_and_restart(self):
         self.settings.clear()
@@ -16187,6 +17801,48 @@ def app_icon():
     return QIcon()
 
 
+QT_ARROW_LINE = "QFont::setPointSize: Point size <= 0 (-1), must be greater than 0"
+_arrow_measured = False
+
+
+def measure_menu_arrow():
+    """Qt's Windows 11 style sizes the arrow of a push button that has a
+    menu from the button's font size in points, and a font sized in pixels
+    (every one of ours, by the sheet) has none: at the first such button
+    it prints QT_ARROW_LINE on the console, draws the arrow at the size it
+    has all the same, and keeps that width for every button after. No
+    rule of a sheet keeps it from measuring (Qt 6.11: it measures even
+    under a ::menu-indicator rule with a width and a height), so it is
+    made to measure here, once, before the window is built, with that one
+    line not printed; anything else Qt says meanwhile is. The width it
+    keeps is the one it would have found: nothing moves on the screen.
+    Its other places that say the same line say it at every paint (a
+    submenu's arrow in a menu with no sheet, a tool button's menu half, a
+    push button with a menu and the style's own border): none is in the
+    window, and this does not hide them."""
+    global _arrow_measured
+    app = QApplication.instance()
+    if _arrow_measured or app is None or sys.platform != "win32":
+        return
+    _arrow_measured = True
+    probe = QWidget()                           # never shown, gone with this call
+    font = probe.font()
+    font.setPixelSize(15)
+    probe.setFont(font)
+    heard = []
+    before = qInstallMessageHandler(lambda mode, context, text: heard.append(text))
+    try:
+        app.style().pixelMetric(QStyle.PM_MenuButtonIndicator, None, probe)
+    finally:
+        qInstallMessageHandler(before)
+    for text in heard:
+        if text != QT_ARROW_LINE:
+            try:
+                print(text, file=sys.stderr, flush=True)
+            except (OSError, ValueError, AttributeError):
+                pass
+
+
 def greet():
     """The logo on the console at launch; nothing when there is none
     (pythonw) or it cannot take the text."""
@@ -16206,6 +17862,9 @@ if __name__ == "__main__":
             ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("workinprogress.gacha")
         except (AttributeError, OSError):
             pass
+    # Qt's line about the FFmpeg it plays with ("Using Qt multimedia with FFmpeg
+    # version ...") stays off the console; its warnings and errors still show
+    QLoggingCategory.setFilterRules("qt.multimedia.ffmpeg.info=false")
     app = QApplication(sys.argv)
     app.setWindowIcon(app_icon())
     win = Main()

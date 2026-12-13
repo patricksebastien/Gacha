@@ -707,6 +707,9 @@ ECHO_TIMES = ("off", "1/64", "1/32", "1/16", "1/8", "3/16", "1/4", "3/8", "1/2",
 def page_mix():
     ws = [Status((0, TOP, W, STATUS_H))]
     ws.append(Fader((0, 8, 6, 14), "volume", AMBER, "main volume", meter="level"))
+    # under it, in the row of the stems' switches: the bursts' own volume, a
+    # fader lying down (left = silent, right = unity), in the burst pads' colour
+    ws.append(Fader((0, 4, 6, 3), "burst_vol", MAGENTA, "burst volume"))
     cols = split(8, 38, 5, gap=1)
     for (x, w), ch in zip(cols, CHANNELS):
         ws.append(Fader((x, 8, w, 14), f"avol_{ch}", TEAL if ch != "live" else LIME,
@@ -720,9 +723,11 @@ def page_mix():
     ws.append(Scenes((0, 0, 32, 3)))
     ws.append(Pad((33, 0, 4, 3), "scene_morph", PINK, "scene morph", kind="toggle"))
     ws.append(Pad((38, 0, 4, 3), "video_off", RED, "video off", kind="toggle"))
-    return Page("mix", "Mix", ws, "the main volume with the output level, the five channel "
-                "volumes with the stems and the live input under them, Link, MIDI out, the "
-                "metronome, the eight scenes (tap loads, hold saves) and the morph switch")
+    return Page("mix", "Mix", ws, "the main volume with the output level, under it the "
+                "bursts' volume (magenta, lying down: left silent, right unity), the five "
+                "channel volumes with the stems and the live input under them, Link, MIDI "
+                "out, the metronome, the eight scenes (tap loads, hold saves) and the morph "
+                "switch")
 
 
 def page_racks():

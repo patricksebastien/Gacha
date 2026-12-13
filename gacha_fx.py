@@ -95,6 +95,7 @@ FX_SETTINGS / FX_SET below, set from the GUI thread and read per block.
     y = rack.process(x)               # (2, bs) float32 in, same out; audio thread
 """
 import random
+import time
 from bisect import bisect_right
 
 import numpy as np
@@ -1125,6 +1126,8 @@ class Rack:
         self._plug = {}                                       # lazily built plugins
         self._fifo = {}                                       # key -> (2, n) pending output
         self._delay_s = None
+        self.took = None                                      # the last block's slowest effect, (key, s):
+                                                              # for a stall's line (gacha_glitch.Stages)
 
     @property
     def idle(self):
@@ -1267,6 +1270,7 @@ class Rack:
         bs = x.shape[1]
         y = x
         moves = self.moves
+        pc, slow, slowest = time.perf_counter, 0.0, None      # (Stages: the slowest effect, timed)
         for key, _l, _d, _t in AUDIO_FX:
             if key in NOT_IN_CHAIN:
                 continue
@@ -1284,8 +1288,17 @@ class Rack:
             now = self._now[key]
             if target == 0.0 and now == 0.0:
                 continue
+            t_fx = pc()
             if now == 0.0 and key in self._plug:
-                self._plug[key].reset()                    # fresh tail
+                if key == "delay":
+                    # a new one, not this one reset: pedalboard's reset() clears
+                    # the delay's whole line, its longest time's worth, 0.2 ms
+                    # and up to 2 (a stall at 128 frames: the delays coming on
+                    # in the glitch log of 2026-12-03); a new one is 0.04 ms
+                    # and the same sound, _get() makes it as on the first use
+                    del self._plug[key]
+                else:
+                    self._plug[key].reset()                # fresh tail
                 self._fifo.pop(key, None)
             a = target if target != 0.0 else now          # params while fading out
             wet = self._fit(key, self._wet(key, np.ascontiguousarray(y, dtype=np.float32), a), y)
@@ -1301,6 +1314,10 @@ class Rack:
                 w = w_t
             y = y * (1.0 - w) + wet * w
             self._now[key] = target
+            t_fx = pc() - t_fx
+            if t_fx > slow:
+                slow, slowest = t_fx, key
+        self.took = None if slowest is None else (slowest, slow)
         y = self._eq.process(y)
         y = self._pan(y, moves)
         vol = max(0.0, min(1.0, float(self.vol))) ** 2      # a gentle taper

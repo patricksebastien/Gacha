@@ -125,6 +125,25 @@ class Voice:
         return self.stage == ""
 
 
+def _in_a_row(arrs):
+    """The arrays as one (how many, 2, n) array where they already lie,
+    read only, when they are float32, the same (2, n), and one right after
+    the other in the same buffer: a section's stems as the engine gets
+    them, views of the shared memory segment the window laid them out in.
+    None for anything else (arrays of their own: the stack is copied)."""
+    a0 = arrs[0]
+    home = a0.base                                     # the segment's memory, under a view of it
+    if home is None or a0.ndim != 2 or a0.dtype != np.float32 or not a0.flags.c_contiguous:
+        return None
+    at = a0.__array_interface__["data"][0]
+    for i, a in enumerate(arrs):
+        if a.shape != a0.shape or a.dtype != np.float32 or not a.flags.c_contiguous \
+                or a.base is not home or a.__array_interface__["data"][0] != at + i * a0.nbytes:
+            return None
+    return np.lib.stride_tricks.as_strided(a0, shape=(len(arrs),) + a0.shape,
+                                           strides=(a0.nbytes,) + a0.strides, writeable=False)
+
+
 class Fragments:
     def __init__(self, sr):
         self.sr = int(sr)
@@ -134,7 +153,9 @@ class Fragments:
         self._duck_end = 0.0                  # the duck at the last block's end
         # the section's stems stacked, (stems, 2, n), so every voice's grains
         # are one gather for all of them, and summed, left, for the alignment;
-        # built ahead by prepare() (the GUI thread, from the player's queue())
+        # made ahead by prepare() (the thread of the player's queue() and
+        # replace(): in the engine, the one that reads the window's commands,
+        # where the stack is the stems as they lie in their shared segment)
         self._all = None
         self._mono = None
         self._names = ()                      # the stems' order in _all
@@ -143,16 +164,55 @@ class Fragments:
         self._base = None                     # (stack, mono) buffers behind _all, pooled
         self._spare = None                    # the buffers behind the stack before, reused
 
-    # ---- GUI thread
-    def prepare(self, stems):
+    # ---- the hand-over's thread (not the audio one)
+    def prepare(self, stems, between=None):
         """A section's stems stacked and summed ahead of its first press:
         70 MB of copying for 8 bars, which the first block with a voice
-        would otherwise do on the audio thread, a stall of many blocks."""
+        would otherwise do on the audio thread, a stall of many blocks.
+
+        Stems that lie in a row in one shared segment (the engine's, out
+        of the window's hand-over: _in_a_row) are the stack as they lie:
+        nothing is copied, and above all nothing that large is made and
+        given back. Giving back the 60 MB of the stack before, prepared
+        and never played (no fragment was pressed), kept the interpreter's
+        lock for 2 to 3 ms on the thread that calls this, the audio
+        callback waiting for it: a click at a randomize or a next section
+        in one hand-over out of two (the M6 at 128 frames, 2026-12-07).
+
+        `between` (LiveAudio.between): called before each piece, so the
+        pieces are done between two buffers of the audio thread; the lock
+        is taken back after every one of them, eighty times a hand-over,
+        and each time in a buffer made that buffer wait."""
         if not stems:
             return
         names = tuple(stems)
         S = len(names)
         n = next(iter(stems.values())).shape[1]
+        base, self._spare = self._spare, None
+        row = _in_a_row([stems[k] for k in names])
+        if row is not None:
+            mbuf = base[1] if base is not None and base[1].shape[0] >= n else None
+            if mbuf is None:
+                mbuf = np.empty(n, np.float32)
+                ctypes.memset(mbuf.ctypes.data, 0, mbuf.nbytes)
+            mono = mbuf[:n]
+            # the sum of the lefts, and every page of the segment read once
+            # on the way, a piece at a time (the lock let go between them):
+            # a page new to this process, first read by the audio thread,
+            # could make it wait behind an older segment being let go
+            step = 96000
+            for i in range(S):
+                for a in range(0, n, step):
+                    if between is not None:
+                        between(0.0003)
+                    if i:
+                        mono[a:a + step] += row[i, 0, a:a + step]
+                    else:
+                        mono[a:a + step] = row[0, 0, a:a + step]
+                    row[i, 1, a:a + step:1024].sum()          # the rights: a frame a page is enough
+                row[i, 1, n - 1:].sum()
+            self._next = (id(stems), names, row, mono, (None if base is None else base[0], mbuf))
+            return
         # one np.stack of the lot keeps the GIL for the whole copy (15 ms
         # measured, the audio callback waiting), and fresh memory costs
         # as much again while its pages fault in: the copy goes a slice
@@ -160,9 +220,8 @@ class Fragments:
         # pooled buffers (the ones behind the stack before last, warm)
         # that only grow when a section longer than any before arrives,
         # touched first by a memset through ctypes, which lets the GIL go
-        base, self._spare = self._spare, None
-        if base is None or base[0].shape[0] < S or base[0].shape[2] < n:
-            cap = n if base is None else max(n, base[0].shape[2])
+        if base is None or base[0] is None or base[0].shape[0] < S or base[0].shape[2] < n:
+            cap = n if base is None or base[0] is None else max(n, base[0].shape[2])
             stack = np.empty((S, 2, cap), np.float32)
             ctypes.memset(stack.ctypes.data, 0, stack.nbytes)
             mbuf = np.empty(cap, np.float32)
@@ -173,10 +232,14 @@ class Fragments:
         for i, k in enumerate(names):
             d = stems[k]
             for a in range(0, n, step):
+                if between is not None:
+                    between(0.0001)
                 allv[i, :, a:a + step] = d[:, a:a + step]
         mono = base[1][:n]
         mono[:] = 0.0
         for i in range(S):
+            if between is not None:
+                between(0.0003)
             mono += allv[i, 0]
         self._next = (id(stems), names, allv, mono, base)
 
